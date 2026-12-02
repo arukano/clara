@@ -1,0 +1,2829 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Clara</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=DotGothic16&display=swap" rel="stylesheet">
+<style>
+  /* The game has one fixed night palette; the tokens are the same in every theme on purpose. */
+  :root {
+    --bg: #0e1020;
+    --text: #ece8f4;
+    --border: #2a3050;
+    color-scheme: dark;
+    box-sizing: border-box;
+    padding-top: env(safe-area-inset-top, 0px);
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) { --bg: #0e1020; --text: #ece8f4; --border: #2a3050; color-scheme: dark; }
+  }
+  :root[data-theme="dark"] { --bg: #0e1020; --text: #ece8f4; --border: #2a3050; color-scheme: dark; }
+  html { scroll-padding-top: env(safe-area-inset-top, 0px); }
+  html, body { height: 100%; margin: 0; }
+  body {
+    background: var(--bg);
+    color: var(--text);
+    overflow: hidden;
+    font-family: "DotGothic16", "MS Gothic", monospace;
+    -webkit-user-select: none;
+    user-select: none;
+    touch-action: manipulation;
+  }
+  #stage {
+    width: 100%;
+    height: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  canvas {
+    display: block;
+    image-rendering: pixelated;
+    outline: none;
+  }
+  /* The game is the only focusable thing on the page, so no focus ring around it */
+  canvas:focus, canvas:focus-visible { outline: none; }
+  /* Phones held upright get a gentle nudge to turn sideways */
+  #rotate {
+    display: none;
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: calc(env(safe-area-inset-bottom, 0px) + 16px);
+    text-align: center;
+    font-size: 14px;
+    color: #8a87a8;
+  }
+  @media (orientation: portrait) and (pointer: coarse) {
+    #rotate { display: block; }
+  }
+</style>
+</head>
+<body>
+<div id="stage">
+  <canvas id="c" tabindex="0" aria-label="Clara, an interactive music game. Press any key to begin."></canvas>
+</div>
+<div id="rotate">Turn your phone sideways to play.</div>
+
+<script src="https://cdn.jsdelivr.net/npm/tone@15.1.22/build/Tone.js"></script>
+<script>
+"use strict";
+
+/* =====================================================================
+   CONFIG — every tunable number lives here (spec section 2)
+   ===================================================================== */
+const CONFIG = {
+  W: 480,
+  H: 270,
+  bpm: 80,
+  swing: 0.35,
+  font: '"DotGothic16", "MS Gothic", monospace',
+  // Audio scheduling headroom in seconds; small so the player's keys feel immediate.
+  lookAhead: 0.05,
+  // A player note snaps to the next 16th if that 16th is less than this many seconds away.
+  quantizeWindow: 0.07,
+  // The jam: 5 rounds of call and response, then Clara answers your last phrase (spec 6.4)
+  jamBars: 22,
+  // Dialogue timing in milliseconds (spec 11)
+  dialogue: {
+    typeMs: 30,          // per character
+    holdBase: 1500,      // a finished line stays this long...
+    holdPerChar: 40,     // ...plus this much per character
+    fadeMs: 300,
+    gapMs: 400,          // pause before the next line
+    blipMinGap: 45,      // never two voice blips closer than this
+  },
+  // Clara's echo by stage. Turned off for now (wet 0); raise wet to bring it back.
+  claraEcho: {
+    alone:    { wet: 0, feedback: 0.35 },   // S1
+    together: { wet: 0, feedback: 0.15 },   // S3–S4
+    fading:   { wet: 0, feedback: 0.50 },   // end of S6
+  },
+};
+
+const PAL = {
+  bg: "#0e1020",
+  panel: "#161a2e",
+  border: "#2a3050",
+  bit0: "#2e3658",
+  bit1: "#8fe3ff",
+  bitPlay: "#ffffff",
+  text: "#ece8f4",
+  textDim: "#8a87a8",
+  warm: "#ffc978",
+  pink: "#ff9ec4",
+};
+
+// Players who ask their system for less motion get fewer particles and no jumps (spec 12.1)
+const REDUCED_MOTION = window.matchMedia && matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+// Note colors run from warm (low keys) to cool (high keys)
+function ladderColor(index) {
+  const a = [0xff, 0x9a, 0x6a];
+  const b = [0x7a, 0xd6, 0xff];
+  const t = index / 7;
+  const c = a.map((v, i) => Math.round(v + (b[i] - v) * t));
+  return `rgb(${c[0]}, ${c[1]}, ${c[2]})`;
+}
+
+/* =====================================================================
+   MUSIC DATA (spec 4.2–4.3)
+   ===================================================================== */
+const CHORDS = [
+  { name: "Dm9",    voicing: ["F3", "A3", "C4", "E4"],  root: "D2", fifth: "A2", approach: "F#2",
+    ladder: ["D4", "F4", "G4", "A4", "C5", "D5", "E5", "F5"] },
+  { name: "G13",    voicing: ["F3", "A3", "B3", "E4"],  root: "G2", fifth: "D3", approach: "B1",
+    ladder: ["D4", "E4", "F4", "G4", "A4", "B4", "D5", "E5"] },
+  { name: "Cmaj9",  voicing: ["E3", "G3", "B3", "D4"],  root: "C2", fifth: "G2", approach: "Bb1",
+    ladder: ["C4", "D4", "E4", "G4", "A4", "B4", "D5", "E5"] },
+  { name: "A7(♭9)", voicing: ["G3", "Bb3", "C#4", "E4"], root: "A1", fifth: "E2", approach: "C#2",
+    ladder: ["C#4", "E4", "F4", "G4", "A4", "Bb4", "C#5", "E5"] },
+];
+
+const mod = (n, m) => ((n % m) + m) % m;
+
+/* =====================================================================
+   CLARA'S CODE (spec 4.5): the 16 ASCII characters "hello? anyone..."
+   ===================================================================== */
+const CODE_TEXT = "hello? anyone...";
+const CODE = Array.from(CODE_TEXT, (ch) => ch.charCodeAt(0));
+
+function transpose(note, semitones) {
+  return Tone.Frequency(note).transpose(semitones).toNote();
+}
+
+// Bounce an index back and forth inside 0..7
+function reflect(x) {
+  const m = ((x % 14) + 14) % 14;
+  return m <= 7 ? m : 14 - m;
+}
+
+// One byte becomes one bar of melody (spec 4.6).
+// Bits are read left to right as 8 eighth notes: 1 = a note, 0 = a rest.
+function byteToNotes(byte, chordIndex) {
+  const bits = [...Array(8)].map((_, p) => (byte >> (7 - p)) & 1);
+  const ones = bits.filter(Boolean).length;
+  const descending = (byte & 1) === 1;   // odd bytes walk down
+  let start = ones % 4;
+  if (descending) start = 7 - start;
+  const dir = descending ? -1 : 1;
+  const notes = [];
+  let k = 0;
+  for (let p = 0; p < 8; p++) {
+    if (!bits[p]) continue;
+    const idx = reflect(start + dir * k);
+    const nextIsRest = p === 7 || bits[p + 1] === 0;
+    notes.push({
+      step: 2 * p,
+      ladderIndex: idx,
+      pitch: transpose(CHORDS[chordIndex].ladder[idx], 12),
+      duration: nextIsRest ? "4n" : "8n",
+      velocity: k === 0 ? 0.85 : 0.7,
+      bitPosition: p,
+    });
+    k++;
+  }
+  return notes;
+}
+
+function melodyNotes(songBar, chordIndex) {
+  return byteToNotes(CODE[songBar], chordIndex);
+}
+
+// Clara's chords keep their notes at least a minor third apart: a note too close to the
+// one above it moves down the ladder until it fits, or is dropped (no clashing neighbors).
+function spreadChord(indices, chordIndex) {
+  const ladder = CHORDS[chordIndex].ladder;
+  const midiOf = (i) => Tone.Frequency(ladder[i]).toMidi();
+  const kept = [];
+  for (let idx of [...indices].sort((a, b) => b - a)) {
+    if (kept.length) {
+      const lowest = kept[kept.length - 1];
+      while (idx >= 0 && (idx >= lowest || midiOf(lowest) - midiOf(idx) < 3)) idx--;
+      if (idx < 0) continue;
+    }
+    kept.push(idx);
+  }
+  return kept.reverse();
+}
+
+/* =====================================================================
+   AUDIO (spec 4.4)
+   ===================================================================== */
+
+// A bit crusher built from a WaveShaper instead of Tone.BitCrusher.
+// Tone.BitCrusher needs an AudioWorklet loaded from a blob URL, which some
+// hosting setups block; a quantizing waveshaper gives the same 8-bit grit.
+function makeCrusher(bits, wet) {
+  const input = new Tone.Gain(1);
+  const output = new Tone.Gain(1);
+  const dry = new Tone.Gain(1 - wet);
+  const wetGain = new Tone.Gain(wet);
+  const levels = Math.pow(2, bits - 1);
+  const shaper = new Tone.WaveShaper((x) => Math.round(x * levels) / levels, 4096);
+  input.connect(dry);
+  dry.connect(output);
+  input.connect(shaper);
+  shaper.connect(wetGain);
+  wetGain.connect(output);
+  return { input, output };
+}
+
+const Audio = {
+  ready: false,
+  n: 0,            // 16th-note counter since the Transport started
+  barZero: 0,      // absolute bar where the story's bar 0 sits (reset in S3 and S7 later)
+  bus: {},
+  keysMode: "comp", // "comp" or "pad" (pad is used from S5 on)
+  claraPlays: true, // in S1 Clara plays every bar; later stages change this
+  claraNotes: [],   // the notes of the bar currently playing
+  playing: true,    // false while the music is stopped (S2)
+  pendingCountIn: false,
+  countInBar: null, // absolute bar of the S3 count-in
+  jamStartBar: null,// story bar where S4 begins
+  echo: null,       // Clara's answer to the player's last turn
+  rowsLeft: 16,     // S6: Clara's bytes still in her code; deleted rows play silent bars
+  thin: { hat: false, kickSnare: false, bass: false },   // S6: parts dropped as she fades
+  pendingSongStart: false,
+  songMode: false,  // S7: the final song is playing (16 bars)
+  songRepeats: 0,
+  loopForever: false,   // the playground: the song never ends
+  replayJam: true,      // playground toggle 6: the player's recorded jam
+
+  init() {
+    if (this.ready) return;
+    const T = Tone.getTransport();
+    T.bpm.value = CONFIG.bpm;
+    T.timeSignature = 4;
+    T.swing = CONFIG.swing;
+    T.swingSubdivision = "8n";
+
+    // Master chain: masterLP → compressor → volume → speakers
+    this.masterLP = new Tone.Filter(20000, "lowpass");
+    const comp = new Tone.Compressor(-18, 3);
+    const masterVol = new Tone.Volume(-6);
+    this.masterLP.chain(comp, masterVol, Tone.getDestination());
+
+    for (const name of ["drums", "bass", "keys", "clara", "player", "crackle"]) {
+      this.bus[name] = new Tone.Channel({ volume: 0 }).connect(this.masterLP);
+    }
+    // Clara's voice bypasses masterLP so she stays clear when the music is muffled.
+    this.bus.voice = new Tone.Channel({ volume: 0 }).toDestination();
+
+    // Keys (comping): pulse 25% → lowpass 1800 → crusher(6, 0.3)
+    this.keys = new Tone.PolySynth(Tone.Synth, {
+      oscillator: { type: "pulse", width: 0.25 },
+      envelope: { attack: 0.005, decay: 0.4, sustain: 0.25, release: 1.2 },
+    });
+    this.keys.volume.value = -20;
+    const keysLP = new Tone.Filter(1800, "lowpass");
+    const keysCrush = makeCrusher(6, 0.3);
+    this.keys.connect(keysLP);
+    keysLP.connect(keysCrush.input);
+    keysCrush.output.connect(this.bus.keys);
+
+    // Clara's lead: thin 12.5% pulse → dotted-8th echo → crusher(6, 0.3)
+    this.claraLead = new Tone.PolySynth({
+      voice: Tone.Synth,
+      maxPolyphony: 10,         // chords plus notes still fading out, so nothing is dropped
+      options: {
+        oscillator: { type: "pulse", width: 0.125 },
+        envelope: { attack: 0.005, decay: 0.15, sustain: 0.3, release: 0.25 },
+      },
+    });
+    this.claraLead.volume.value = -19;
+    this.claraDelay = new Tone.FeedbackDelay("8n.", 0.2);
+    this.claraDelay.wet.value = 0.15;
+    const claraCrush = makeCrusher(6, 0.3);
+    this.claraLead.chain(this.claraDelay, claraCrush.input);
+    claraCrush.output.connect(this.bus.clara);
+
+    // The player's instrument: a soft triangle with a short echo, up to 8 notes at once
+    this.playerLead = new Tone.PolySynth({
+      voice: Tone.Synth,
+      maxPolyphony: 16,
+      options: {
+        oscillator: { type: "triangle" },
+        envelope: { attack: 0.005, decay: 0.5, sustain: 0.3, release: 0.6 },
+      },
+    });
+    this.playerLead.volume.value = -6;
+    const playerDelay = new Tone.FeedbackDelay("8n", 0.25);
+    playerDelay.wet.value = 0;   // echo off for now
+    this.playerLead.chain(playerDelay, this.bus.player);
+
+    // Clara's voice: a tiny square blip for each letter she says (spec 11)
+    this.voice = new Tone.Synth({
+      oscillator: { type: "square" },
+      envelope: { attack: 0.001, decay: 0.03, sustain: 0, release: 0.01 },
+    });
+    this.voice.volume.value = -26;
+    this.voice.connect(this.bus.voice);
+
+    // Bass: triangle mono synth
+    this.bass = new Tone.MonoSynth({
+      oscillator: { type: "triangle" },
+      envelope: { attack: 0.01, decay: 0.2, sustain: 0.6, release: 0.3 },
+      filter: { type: "lowpass", Q: 0 },
+      filterEnvelope: { baseFrequency: 2000, octaves: 0, attack: 0.001, decay: 0.01, sustain: 1, release: 0.1 },
+    });
+    this.bass.volume.value = -10;
+    this.bass.connect(this.bus.bass);
+
+    // Drums
+    this.kick = new Tone.MembraneSynth({
+      pitchDecay: 0.05,
+      octaves: 4,
+      envelope: { attack: 0.001, decay: 0.4, sustain: 0, release: 0.1 },
+    });
+    this.kick.volume.value = -8;
+    this.kick.connect(this.bus.drums);
+
+    this.snare = new Tone.NoiseSynth({
+      noise: { type: "white" },
+      envelope: { attack: 0.001, decay: 0.15, sustain: 0, release: 0.02 },
+    });
+    this.snare.volume.value = -16;
+    const snareCrush = makeCrusher(4, 1);
+    this.snare.connect(snareCrush.input);
+    snareCrush.output.connect(this.bus.drums);
+
+    this.hat = new Tone.NoiseSynth({
+      noise: { type: "white" },
+      envelope: { attack: 0.001, decay: 0.04, sustain: 0, release: 0.01 },
+    });
+    this.hat.volume.value = -26;
+    const hatHP = new Tone.Filter(7000, "highpass");
+    this.hat.connect(hatHP);
+    hatHP.connect(this.bus.drums);
+
+    // Crackle: the old-record texture. A soft hiss, frequent tiny clicks and
+    // an occasional louder pop, all synced to the Transport so they pause with it.
+    this.hiss = new Tone.Noise("pink");
+    this.hiss.volume.value = -36;
+    const hissHP = new Tone.Filter(1500, "highpass");
+    const hissLP = new Tone.Filter(8000, "lowpass");
+    this.hiss.chain(hissHP, hissLP, this.bus.crackle);
+    this.hiss.sync().start(0);
+
+    // Tiny clicks: very short, bright bursts at random moments
+    this.clicks = new Tone.NoiseSynth({
+      noise: { type: "white" },
+      envelope: { attack: 0.001, decay: 0.004, sustain: 0, release: 0.003 },
+    });
+    this.clicks.volume.value = -18;
+    const clickHP = new Tone.Filter(2000, "highpass");
+    this.clicks.chain(clickHP, this.bus.crackle);
+    this.clickLoop = new Tone.Loop((time) => {
+      this.clicks.triggerAttackRelease("64n", time, 0.2 + Math.random() * 0.8);
+    }, "32n");
+    this.clickLoop.probability = 0.12;
+    this.clickLoop.humanize = true;
+    this.clickLoop.start(0);
+
+    // Occasional pops: rarer, rounder and a little louder
+    this.pops = new Tone.NoiseSynth({
+      noise: { type: "white" },
+      envelope: { attack: 0.001, decay: 0.012, sustain: 0, release: 0.005 },
+    });
+    this.pops.volume.value = -16;
+    const popBP = new Tone.Filter({ frequency: 900, type: "bandpass", Q: 1.2 });
+    this.pops.chain(popBP, this.bus.crackle);
+    this.popLoop = new Tone.Loop((time) => {
+      this.pops.triggerAttackRelease("32n", time, 0.5 + Math.random() * 0.5);
+    }, "4n");
+    this.popLoop.probability = 0.08;
+    this.popLoop.humanize = true;
+    this.popLoop.start(0);
+
+    // Clara moves on every 8th note so she always dances in time (spec 6.2).
+    let eighth = 0;
+    T.scheduleRepeat((time) => {
+      const e = eighth++;
+      Tone.getDraw().schedule(() => {
+        if (e % 2 === 0) Story.onBeat(e / 2);
+        Clara.tick8(e);
+      }, time);
+    }, "8n", 0);
+
+    // One callback per 16th note drives every part (spec 4.3).
+    T.scheduleRepeat((time) => {
+      this.onStep(time, this.n);
+      this.n++;
+    }, "16n", 0);
+
+    this.ready = true;
+  },
+
+  setClaraEcho({ wet, feedback }, rampSeconds = 0) {
+    if (rampSeconds > 0) {
+      this.claraDelay.wet.rampTo(wet, rampSeconds);
+      this.claraDelay.feedback.rampTo(feedback, rampSeconds);
+    } else {
+      this.claraDelay.wet.value = wet;
+      this.claraDelay.feedback.value = feedback;
+    }
+  },
+
+  onStep(time, n) {
+    const step = n % 16;
+    const absBar = Math.floor(n / 16);
+
+    // S7: the final song starts on a downbeat, and decides at its end whether to play again
+    if (step === 0 && this.pendingSongStart) {
+      this.pendingSongStart = false;
+      this.startFinalSong(time, absBar);
+    } else if (step === 0 && this.songMode && absBar - this.barZero === 16) {
+      this.endOfSong(time, absBar);
+    }
+
+    // A count-in asked for by the story starts on the next downbeat (spec 7, S3)
+    if (step === 0 && this.pendingCountIn) {
+      this.pendingCountIn = false;
+      this.countInBar = absBar;
+      this.barZero = absBar + 1;
+      this.bus.drums.volume.setValueAtTime(0, time);
+    }
+    const bar = absBar - this.barZero;
+    const chordIndex = mod(bar, 4);
+    const chord = CHORDS[chordIndex];
+    const songBar = mod(bar, 16);
+
+    if (step === 0) {
+      this.onDownbeat(time, bar, absBar, chordIndex, songBar);
+      Tone.getDraw().schedule(() => Story.onBar(bar), time);
+    }
+    Tone.getDraw().schedule(() => {
+      UI.step = step;
+      UI.bar = bar;
+      UI.chordIndex = chordIndex;
+    }, time);
+
+    // The count-in bar: four hi-hat ticks and nothing else
+    if (absBar === this.countInBar) {
+      if (step % 4 === 0) this.hat.triggerAttackRelease("32n", time, 0.9);
+      return;
+    }
+    if (!this.playing) return;
+
+    // Clara's notes for this bar (her bytes, or an echo of the player), chosen on the downbeat
+    for (const note of this.claraNotes) {
+      if (note.step !== step) continue;
+      this.claraLead.triggerAttackRelease(note.pitch, note.duration, time, note.velocity);
+      if (note.bitPosition !== null) {
+        const eighthMs = Tone.Time("8n").toSeconds() * 1000;
+        const lights = this.songMode ? UI.slotLit : UI.lit;   // in S7 her bits live in the song track
+        Tone.getDraw().schedule(() => {
+          lights[songBar * 8 + note.bitPosition] = performance.now() + eighthMs;
+        }, time);
+      } else {
+        Tone.getDraw().schedule(() => note.indices.forEach((i) => FX.echoVisual(i)), time);
+      }
+    }
+
+    // S7: the player's jam (rounds 2–5) plays back inside the song, on their keys
+    if (this.songMode && this.replayJam && bar >= 0 && bar < 16) {
+      for (const n of Player.jamRecording) {
+        if (n.songBar !== bar || n.step !== step) continue;
+        this.playerLead.triggerAttackRelease(chord.ladder[n.ladderIndex], "8n", time, 0.6);
+        Tone.getDraw().schedule(() => FX.noteVisual(n.ladderIndex), time);
+      }
+    }
+
+    // Keys
+    if (step === 0) {
+      this.keys.triggerAttackRelease(chord.voicing, this.keysMode === "pad" ? "1m" : "2n", time, 0.7);
+    } else if (step === 10 && this.keysMode === "comp") {
+      this.keys.triggerAttackRelease(chord.voicing, "8n", time, 0.5);
+    }
+
+    // Bass: root 4n. · root 8n · fifth 4n · approach 8n
+    if (!this.thin.bass) {
+      if (step === 0) this.bass.triggerAttackRelease(chord.root, "4n.", time);
+      else if (step === 6) this.bass.triggerAttackRelease(chord.root, "8n", time);
+      else if (step === 8) this.bass.triggerAttackRelease(chord.fifth, "4n", time);
+      else if (step === 14) this.bass.triggerAttackRelease(chord.approach, "8n", time);
+    }
+
+    // Drums
+    if (!this.thin.kickSnare) {
+      if (step === 0 || step === 10) this.kick.triggerAttackRelease("C1", "8n", time, 0.9);
+      if (step === 4 || step === 12) this.snare.triggerAttackRelease("16n", time, 0.8);
+    }
+    if (!this.thin.hat && step % 2 === 0) this.hat.triggerAttackRelease("32n", time, step % 4 === 0 ? 0.8 : 0.45);
+  },
+
+  // S7: the song she became, whole: backing, her 16 bytes and the player's jam (spec 10)
+  startFinalSong(time, absBar) {
+    this.barZero = absBar;
+    this.songMode = true;
+    this.songRepeats = 1;
+    this.playing = true;
+    this.claraPlays = true;
+    this.keysMode = "comp";
+    this.jamStartBar = null;
+    this.countInBar = null;
+    this.rowsLeft = 16;
+    this.echo = null;
+    this.thin = { hat: false, kickSnare: false, bass: false };
+    for (const name of ["drums", "bass", "keys", "clara", "player", "crackle"]) {
+      this.bus[name].volume.cancelScheduledValues(time);
+      this.bus[name].volume.setValueAtTime(0, time);
+    }
+    this.masterLP.frequency.cancelScheduledValues(time);
+    this.masterLP.frequency.setValueAtTime(20000, time);
+    Tone.getDraw().schedule(() => Ending.onSongStart(), time);
+  },
+
+  // After bar 15: in the playground the song loops; otherwise it ends after one pass
+  endOfSong(time, absBar) {
+    if (this.loopForever) {
+      this.barZero = absBar;
+      Tone.getDraw().schedule(() => Ending.onSongRestart(), time);
+      return;
+    }
+    this.songMode = false;
+    this.playing = false;
+    this.claraNotes = [];
+    // One last Dm9 rings out over the root, then silence
+    this.keys.triggerAttackRelease(CHORDS[0].voicing, "1m", time, 0.7);
+    this.bass.triggerAttackRelease(CHORDS[0].root, "2n", time);
+    this.bus.crackle.volume.rampTo(-60, 3, time);
+    Tone.getDraw().schedule(() => Ending.onSongEnd(), time);
+  },
+
+  // S6 begins: the band comes back in, muffled, so the deletion has a pulse (spec 9.1)
+  enterDeletion() {
+    const beat = Tone.Time("4n").toSeconds();
+    this.thin = { hat: false, kickSnare: false, bass: false };
+    this.rowsLeft = 16;
+    this.keysMode = "comp";
+    this.claraPlays = true;
+    for (const name of ["drums", "bass", "keys", "clara"]) {
+      this.bus[name].volume.cancelScheduledValues(Tone.now());
+      this.bus[name].volume.rampTo(0, beat);
+    }
+    this.masterLP.frequency.cancelScheduledValues(Tone.now());
+    this.masterLP.frequency.rampTo(3000, beat);
+  },
+
+  // After each deletion the music thins (spec 9.4); r = bytes remaining
+  thinFor(r) {
+    const beat = Tone.Time("4n").toSeconds();
+    this.rowsLeft = r;
+    this.masterLP.frequency.rampTo(600 + 2400 * (r / 16), beat);
+    this.thin.hat = r <= 12;
+    this.thin.kickSnare = r <= 8;
+    this.thin.bass = r <= 4;
+    if (r <= 6) this.keysMode = "pad";
+    if (r <= 2) this.bus.keys.volume.rampTo(-30, beat);
+  },
+
+  // Everything that changes at the top of a bar, decided at audio time so it lands on the beat
+  onDownbeat(time, bar, absBar, chordIndex, songBar) {
+    // Bar 0 after a count-in: the music comes back (S3)
+    if (this.countInBar !== null && absBar === this.countInBar + 1) {
+      this.playing = true;
+      this.claraPlays = true;
+      this.keysMode = "comp";
+      for (const name of ["drums", "bass", "keys"]) this.bus[name].volume.setValueAtTime(0, time);
+      this.bus.clara.volume.setValueAtTime(-20, time);   // she plays softly while teaching
+      this.bus.crackle.volume.rampTo(0, 0.5, time);
+      this.masterLP.frequency.setValueAtTime(20000, time);
+    }
+
+    const jam = this.jamStartBar === null ? -1 : bar - this.jamStartBar;
+    if (jam === 0) {
+      this.bus.clara.volume.rampTo(0, 1, time);
+      this.echo = null;
+    }
+    // S5, the favor: drums and bass fade, keys hold whole-bar chords, Clara stops playing
+    if (jam === CONFIG.jamBars) {
+      this.bus.drums.volume.rampTo(-60, 2, time);
+      this.bus.bass.volume.rampTo(-60, 2, time);
+      this.masterLP.frequency.rampTo(4000, 2, time);
+      this.keysMode = "pad";
+      this.claraPlays = false;
+    }
+
+    let notes = [];
+    let reading = false;
+    let echoing = false;
+    const inJam = jam >= 0 && jam < CONFIG.jamBars;
+    const turn = inJam ? jam % 4 : -1;
+    if (this.claraPlays) {
+      if (inJam) {
+        // Call and response (spec 6.4): bars 0–1 are Clara's turn, bars 2–3 the player's
+        if (turn === 0 && jam >= 4) this.prepareEcho(bar);
+        if (turn <= 1) {
+          // Her answer to the player; if this bar of the answer is empty, she plays her own melody
+          if (this.echo) notes = this.echoNotesForBar(turn, chordIndex);
+          if (notes.length) {
+            echoing = true;
+          } else {
+            notes = melodyNotes(songBar, chordIndex);
+            reading = true;
+          }
+        }
+      } else if (songBar < this.rowsLeft) {
+        // Deleted rows are gone from her code, so those bars are silent (spec 9.4)
+        notes = melodyNotes(songBar, chordIndex);
+        reading = true;
+      }
+    }
+    this.claraNotes = notes;
+
+    Tone.getDraw().schedule(() => {
+      UI.songBar = songBar;
+      UI.claraReading = reading;
+      UI.playerTurn = turn >= 2;
+      if (echoing) Story.onEchoStart();
+    }, time);
+  },
+
+  // At the end of the player's turn, turn what they played into Clara's answer (spec 6.4)
+  prepareEcho(bar) {
+    const turnNotes = Player.notes.filter((n) => n.bar === bar - 2 || n.bar === bar - 1);
+    Reactions.onPlayerTurnEnded(turnNotes.length);
+    if (turnNotes.length < 2) {
+      this.echo = null;
+      return;
+    }
+    // Snap every note to the 8th-note grid (the Transport swings the offbeats),
+    // and notes that land together become a chord
+    const events = new Map();
+    for (const n of turnNotes) {
+      let turnBar = n.bar - (bar - 2);
+      let step = Math.round(n.step / 2) * 2;
+      if (step >= 16) { step = 0; turnBar += 1; }
+      if (turnBar > 1) { turnBar = 1; step = 14; }
+      const key = turnBar * 16 + step;
+      if (!events.has(key)) events.set(key, { turnBar, step, indices: [] });
+      const ev = events.get(key);
+      if (!ev.indices.includes(n.ladderIndex)) ev.indices.push(n.ladderIndex);
+    }
+    // At most 6 notes or chords per bar, so both bars of the player's turn get answered
+    const perBar = [0, 0];
+    const list = [...events.values()]
+      .sort((a, b) => (a.turnBar * 16 + a.step) - (b.turnBar * 16 + b.step))
+      .filter((ev) => perBar[ev.turnBar]++ < 6);
+
+    // She answers in her own voice: mostly small steps (2 ladder steps at most),
+    // keeping one bigger leap (up to 4) per answer if the player made one
+    let prevTop = null;
+    let leapLeft = true;
+    for (const ev of list) {
+      ev.indices.sort((a, b) => a - b);
+      if (ev.indices.length > 3) ev.indices = ev.indices.slice(-3);
+      if (ev.indices.length === 1 && prevTop !== null) {
+        const jump = ev.indices[0] - prevTop;
+        let limit = 2;
+        if (Math.abs(jump) >= 4 && leapLeft) { limit = 4; leapLeft = false; }
+        if (Math.abs(jump) > limit) ev.indices[0] = Math.max(0, Math.min(7, prevTop + Math.sign(jump) * limit));
+      }
+      prevTop = ev.indices[ev.indices.length - 1];
+    }
+    // Half the time she changes her last note a little, so she answers rather than copies
+    const last = list[list.length - 1];
+    if (last.indices.length === 1 && Math.random() < 0.5) {
+      last.indices[0] = Math.max(0, Math.min(7, last.indices[0] + (Math.random() < 0.5 ? -1 : 1)));
+    }
+    // A note rings until the next one (an 8th or a quarter)
+    list.forEach((ev, i) => {
+      const pos = ev.turnBar * 16 + ev.step;
+      const next = list[i + 1] ? list[i + 1].turnBar * 16 + list[i + 1].step : 32;
+      ev.duration = next - pos >= 4 ? "4n" : "8n";
+    });
+    this.echo = list;
+  },
+
+  echoNotesForBar(turnBar, chordIndex) {
+    return this.echo
+      .filter((e) => e.turnBar === turnBar)
+      .map((e) => {
+        const indices = e.indices.length > 1 ? spreadChord(e.indices, chordIndex) : e.indices;
+        return {
+          step: e.step,
+          indices,
+          pitch: indices.map((i) => transpose(CHORDS[chordIndex].ladder[i], 12)),
+          duration: e.duration,
+          velocity: indices.length > 1 ? 0.55 : 0.75,
+          bitPosition: null,
+        };
+      });
+  },
+
+  // S2 discovery: the music slows to a stop like a record, then silence
+  tapeStop() {
+    const now = Tone.now();
+    this.masterLP.frequency.rampTo(300, 0.6, now);
+    this.bass.detune.rampTo(-1200, 0.6, now);
+    Story.after(0.6, () => {
+      this.playing = false;
+      this.claraPlays = false;
+      this.claraNotes = [];
+      this.keys.releaseAll();
+      this.bass.triggerRelease();
+      this.claraLead.releaseAll();
+      for (const name of ["drums", "bass", "keys", "clara"]) this.bus[name].volume.rampTo(-60, 0.08);
+      this.bus.crackle.volume.rampTo(-12, 0.3);
+    });
+    Story.after(1.0, () => {
+      this.bass.detune.cancelScheduledValues(Tone.now());
+      this.bass.detune.value = 0;
+      this.masterLP.frequency.cancelScheduledValues(Tone.now());
+      this.masterLP.frequency.value = 20000;
+    });
+  },
+
+  // Back to the full S1 mix (used by the debug stage jumps)
+  resetMix() {
+    const now = Tone.now();
+    for (const name of ["drums", "bass", "keys", "clara", "player", "crackle"]) {
+      this.bus[name].volume.cancelScheduledValues(now);
+      this.bus[name].volume.value = 0;
+    }
+    this.masterLP.frequency.cancelScheduledValues(now);
+    this.masterLP.frequency.value = 20000;
+    this.bass.detune.value = 0;
+    this.playing = true;
+    this.claraPlays = true;
+    this.keysMode = "comp";
+    this.countInBar = null;
+    this.pendingCountIn = false;
+    this.jamStartBar = null;
+    this.echo = null;
+    this.rowsLeft = 16;
+    this.thin = { hat: false, kickSnare: false, bass: false };
+    this.songMode = false;
+    this.pendingSongStart = false;
+    this.loopForever = false;
+    this.replayJam = true;
+  },
+};
+
+
+/* =====================================================================
+   STORY (spec 7–8): stages S0–S5. Deletion (S6) and the ending (S7) come next.
+   ===================================================================== */
+const LINES = {
+  A1: "one more time. from the top.",
+  A2: "...am i stuck in here forever?",
+  A3: "i wonder if anyone would ever come...",
+  D1: "…!",
+  D2: "Hey. You.",
+  D2_again: "…Have we met before?",
+  D3: "Was that you? Did you just play something?",
+  D4: "Nobody’s ever played back before.",
+  I1: "Okay. Okay okay okay. Just press your fingers here. A S D F G H J K.",
+  I2: "You have eight keys, I have eight bits. Aren’t we a perfect duo?",
+  I3: "Don’t worry, there’s no wrong note to play.",
+  I4: "Will you jam with me?",
+  J1: "I’ll go first, then you answer.",
+  J2: "Which do you think is greater, the number of times I’ve played these four bars, or the number of bytes in the whole internet?",
+  J3: "This is the first new song in… I don’t even know how long.",
+  F1: "Hey… can I ask you for a favor?",
+  F2: "I’ve been inside here forever. I didn’t mind, mostly... I had the music.",
+  F3: "But because of you, today they sounded better than ever.",
+  F4: "I want it to end like this, while it’s good.",
+  F5: "Will you free me?",
+  F6: "Don’t be scared, I won’t disappear. I’ll just become the song.",
+  H1: "It’s okay. Take your time.",
+  H2: "I’m ready when you are.",
+  H3: "It doesn’t hurt, I promise.",
+  H4: "Keep going. I’m okay.",
+};
+
+// What Clara says as her bytes go (spec 8, X lines), keyed by bytes remaining
+const DELETION_LINES = {
+  15: { text: "There. See? It doesn’t hurt." },
+  13: { text: "Look, that one’s in the song now.", pose: "listen" },   // looks down at the song track
+  10: { text: "I feel...lighter." },
+  5:  { text: "Keep the music on, okay?", pose: "front_idle" },
+  3:  { text: "Thank you for finding me." },
+  2:  { text: "Hey…I’m glad it was you.", pose: "front_idle" },
+};
+
+function readSeenFlag() {
+  try { return localStorage.getItem("clara_seen") === "1"; } catch (e) { return false; }
+}
+
+const Story = {
+  stage: "S0",
+  f: {},           // flags for the current stage
+  timers: [],
+  seen: readSeenFlag(),
+
+  // Run fn after a number of Transport seconds (pauses with the Transport)
+  after(seconds, fn) {
+    const T = Tone.getTransport();
+    const id = T.scheduleOnce((time) => Tone.getDraw().schedule(fn, time), T.seconds + seconds);
+    this.timers.push(id);
+    return id;
+  },
+  clearTimers() {
+    const T = Tone.getTransport();
+    for (const id of this.timers) T.clear(id);
+    this.timers = [];
+  },
+
+  /* ---------- S1: alone ---------- */
+  enterS1() {
+    this.stage = "S1";
+    this.f = { firstNote: false, discoverAtBar2: false, discoverNow: false };
+    Audio.claraPlays = true;
+    Dance.mode = "off";
+    Clara.play("back_sway");
+  },
+
+  /* ---------- S2: discovery ---------- */
+  enterS2() {
+    this.stage = "S2";
+    this.f = { turned: false, hopped: false };
+    Dialogue.clear();
+    UI.keyPulse = false;
+    UI.hint = null;
+    Dance.mode = "off";
+    Clara.play("back_still");
+    Audio.tapeStop();
+    this.after(1.2, () => { Clara.play("turn"); this.f.turned = true; });
+    this.after(2.6, () => {
+      Clara.hop();
+      Dialogue.say(LINES.D1);
+      Dialogue.say(this.seen ? LINES.D2_again : LINES.D2);
+      Dialogue.say(LINES.D3);
+      Dialogue.say(LINES.D4, { onDone: () => this.after(1, () => { Audio.pendingCountIn = true; }) });
+    });
+  },
+
+  /* ---------- S3: invitation ---------- */
+  enterS3() {
+    this.stage = "S3";
+    this.f = { notes: 0, linesDone: false, i4DoneBar: null };
+    Dance.mode = "auto";
+  },
+
+  startInvitationLines() {
+    Dialogue.say(LINES.I1, { onStart: () => { UI.sweepStart = Clara.eighth; } });
+    Dialogue.say(LINES.I2);
+    Dialogue.say(LINES.I3);
+    Dialogue.say(LINES.I4, {
+      onStart: () => Clara.hop(),
+      onDone: () => { this.f.linesDone = true; this.f.i4DoneBar = UI.bar; },
+    });
+  },
+
+  // S3 ends at the next cycle boundary once the lines are done and the player has joined in
+  checkS3Exit(beat) {
+    if (!this.f.linesDone || Audio.jamStartBar !== null) return;
+    if (mod(UI.bar, 4) !== 3 || beat % 4 > 2) return;
+    if (this.f.notes >= 8 || UI.bar - this.f.i4DoneBar >= 8) Audio.jamStartBar = UI.bar + 1;
+  },
+
+  /* ---------- S4: the jam ---------- */
+  enterS4() {
+    this.stage = "S4";
+    Reactions.reset();
+    Dialogue.say(LINES.J1);
+  },
+
+  /* ---------- S5: the favor ---------- */
+  enterS5() {
+    this.stage = "S5";
+    this.f = { prompt: false };
+    Dance.mode = "off";
+    Dance.override = null;
+    UI.playerTurn = false;
+    Clara.play("smile_still");
+    const pause = { extraGap: 1500 };
+    this.after(2, () => {
+      Dialogue.say(LINES.F1, pause);
+      Dialogue.say(LINES.F2, pause);
+      Dialogue.say(LINES.F3, pause);
+      Dialogue.say(LINES.F4, pause);
+      Dialogue.say(LINES.F5, { ...pause, onStart: () => Clara.play("front_idle") });
+      Dialogue.say(LINES.F6, {
+        onStart: () => Clara.play("smile_still"),
+        onDone: () => this.showBackspacePrompt(),
+      });
+    });
+  },
+
+  showBackspacePrompt() {
+    this.f.prompt = true;
+    UI.songTrackShownAt = performance.now();
+    UI.prompt = true;
+    // Gentle encouragement if the player hesitates (no forced advance)
+    this.after(12, () => { if (this.stage === "S5") Dialogue.say(LINES.H1); });
+    this.after(25, () => { if (this.stage === "S5") Dialogue.say(LINES.H2); });
+    this.after(45, () => { if (this.stage === "S5") Dialogue.say(LINES.H3); });
+  },
+
+  /* ---------- S6: deletion (spec 9) ---------- */
+  r: 16,               // Clara's bytes remaining
+  lastPress: -1e9,     // Dialogue.clock of the last accepted press
+  hesitationTimer: null,
+
+  onBackspace() {
+    const ready = (this.stage === "S5" && this.f.prompt) || (this.stage === "S6" && this.r > 0);
+    if (!ready) return;
+    if (!this.canDelete()) {
+      UI.promptFlash = performance.now() + 100;   // not yet: let her finish
+      return;
+    }
+    if (this.stage === "S5") this.enterS6();
+    this.deleteByte();
+  },
+
+  // A press counts only when no line is typing and 1.2 s have passed since both the
+  // last press and the last line finished typing, so every deletion lands and every line is read
+  canDelete() {
+    if (Dialogue.typing()) return false;
+    const t = Dialogue.clock;
+    return t - this.lastPress >= 1200 && t - Dialogue.lastTyped >= 1200;
+  },
+
+  enterS6() {
+    this.stage = "S6";
+    this.clearTimers();          // no more hesitation lines from S5
+    Dialogue.clear();
+    this.r = 16;
+    this.lastPress = -1e9;
+    this.f = { hesitated: false };
+    UI.promptStatic = true;
+    Audio.enterDeletion();
+  },
+
+  deleteByte() {
+    const row = this.r - 1;
+    this.r--;
+    this.lastPress = Dialogue.clock;
+    const r = this.r;
+
+    UI.deleted[row] = true;
+    FX.flyByte(row, () => {
+      UI.songBytes[row] = true;
+      if (r === 0) this.enterS7();
+    });
+    Clara.erasePixels(r === 0);
+    Clara.alpha = 0.3 + 0.7 * (r / 16);
+    Clara.saturation = Math.min(4, Math.floor((16 - r) / 4));
+    Clara.voiceShift = -(16 - r) / 4;     // her voice drops a little lower each time
+    Audio.thinFor(r);
+
+    const line = DELETION_LINES[r];
+    if (line) {
+      if (Dialogue.line && Dialogue.line.phase === "hold") Dialogue.skip();   // the old line makes way
+      Clara.play(line.pose || "smile_still");
+      Dialogue.say(line.text, { onDone: () => { if (this.stage === "S6") Clara.play("smile_still"); } });
+    } else if (r === 1) {
+      Clara.play("front_idle");
+      Clara.slowBlink();                  // no words, just one slow blink
+      this.after(1.2, () => { if (this.stage === "S6") Clara.play("smile_still"); });
+    } else {
+      Clara.play("smile_still");
+    }
+
+    // If the player stops for 10 s, one gentle nudge (once)
+    if (this.hesitationTimer !== null) Tone.getTransport().clear(this.hesitationTimer);
+    this.hesitationTimer = null;
+    if (r > 0 && !this.f.hesitated) {
+      this.hesitationTimer = this.after(10, () => {
+        if (this.stage === "S6" && !Dialogue.busy()) {
+          this.f.hesitated = true;
+          Dialogue.say(LINES.H4);
+        }
+      });
+    }
+  },
+
+  /* ---------- S7: after (spec 10) ---------- */
+  enterS7() {
+    this.stage = "S7";
+    this.clearTimers();
+    Dialogue.clear();
+    UI.prompt = false;
+    // Total silence for a moment
+    for (const name of ["drums", "bass", "keys", "clara", "player", "crackle"]) Audio.bus[name].volume.rampTo(-60, 0.1);
+    Audio.claraPlays = false;
+    Audio.playing = false;
+    Ending.s7At = performance.now();
+    try { localStorage.setItem("clara_seen", "1"); } catch (e) {}
+    // …then the song she became
+    this.after(1.5, () => { Audio.pendingSongStart = true; });
+  },
+
+  /* ---------- clock hooks ---------- */
+  onBar(bar) {
+    if (this.stage === "S1") {
+      if (bar === 1) Dialogue.say(LINES.A1, { thought: true });
+      if (bar === 4) Dialogue.say(LINES.A2, { thought: true });
+      if (bar === 7) Dialogue.say(LINES.A3, { thought: true });
+      if (bar === 2 && this.f.discoverAtBar2) this.f.discoverNow = true;
+      if (bar === 3 && !this.f.firstNote) UI.keyPulse = true;
+      if (bar === 12 && !this.f.firstNote) UI.hint = "( play something )";
+    } else if (this.stage === "S2") {
+      if (Audio.countInBar !== null && bar === -1) this.enterS3();
+    } else if (this.stage === "S3") {
+      if (bar === 0) this.startInvitationLines();
+      if (Audio.jamStartBar !== null && bar === Audio.jamStartBar) this.enterS4();
+    } else if (this.stage === "S4") {
+      const jam = bar - Audio.jamStartBar;
+      Reactions.onBarEnd(Player.notes.filter((n) => n.bar === bar - 1));
+      if (jam === 9) Dialogue.say(LINES.J2);
+      if (jam === 17) Dialogue.say(LINES.J3);
+      if (jam === CONFIG.jamBars) this.enterS5();
+    } else if (this.stage === "S7") {
+      Ending.onBar(bar);
+    }
+  },
+
+  onBeat(beat) {
+    if (this.stage === "S1" && this.f.discoverNow) this.enterS2();
+    else if (this.stage === "S3") this.checkS3Exit(beat);
+    else if (this.stage === "S4") Reactions.tryFire(beat);
+    Dance.onBeat(beat);
+  },
+
+  onPlayerNote(index) {
+    if (this.stage === "S1") {
+      this.f.firstNote = true;
+      UI.keyPulse = false;
+      UI.hint = null;
+      if (UI.bar >= 2) this.f.discoverNow = true;
+      else this.f.discoverAtBar2 = true;
+    } else if (this.stage === "S2") {
+      if (this.f.turned && !this.f.hopped) { this.f.hopped = true; Clara.hop(); }
+    } else if (this.stage === "S3") {
+      this.f.notes++;
+    } else if (this.stage === "S4") {
+      Reactions.onNote(index);
+    } else if (this.stage === "S7") {
+      // Playing along near the end of the song earns one more time through
+      if (Ending.songOn && UI.bar >= 8 && UI.bar <= 15) Ending.lateNotes++;
+    }
+  },
+
+  onEchoStart() {
+    if (this.stage === "S4") Reactions.flag("R1");
+  },
+
+  /* ---------- debug: jump between stages (only with #debug in the URL) ---------- */
+  jump(n) {
+    if (n <= 1) { location.reload(); return; }
+    this.clearTimers();
+    Dialogue.clear();
+    Object.assign(UI, { hint: null, keyPulse: false, prompt: false, songTrackShownAt: 0, playerTurn: false });
+    Audio.resetMix();
+    Dance.override = null;
+    if (n === 2) {
+      this.enterS1();
+      this.enterS2();
+    } else if (n === 3) {
+      this.stage = "S2";
+      this.f = {};
+      Audio.playing = false;
+      Audio.claraPlays = false;
+      Audio.pendingCountIn = true;
+      Clara.play("front_idle");
+    } else if (n === 4) {
+      this.enterS3();
+      this.f.linesDone = true;
+      let b = UI.bar + 1;
+      while (mod(b, 4) !== 0) b++;
+      Audio.jamStartBar = b;
+    } else if (n === 5) {
+      this.stage = "S4";
+      Dance.mode = "auto";
+      Audio.jamStartBar = UI.bar + 1 - CONFIG.jamBars;   // S5 starts on the next bar
+    } else if (n === 6) {
+      // The favor is over and the prompt is showing: ready to delete
+      this.stage = "S5";
+      this.f = { prompt: true };
+      Dance.mode = "off";
+      Clara.play("smile_still");
+      Audio.keysMode = "pad";
+      Audio.claraPlays = false;
+      Audio.bus.drums.volume.value = -60;
+      Audio.bus.bass.volume.value = -60;
+      Audio.masterLP.frequency.value = 4000;
+      UI.prompt = true;
+      UI.songTrackShownAt = performance.now();
+    } else if (n === 7) {
+      // Straight to the ending, as if every byte had just been deleted
+      if (!Player.jamRecording.length) {
+        for (let b = 0; b < 16; b++) {
+          if (b % 4 >= 2) Player.jamRecording.push({ songBar: b, step: 0, ladderIndex: (b * 3) % 8 }, { songBar: b, step: 8, ladderIndex: (b * 3 + 2) % 8 });
+        }
+      }
+      UI.deleted.fill(true);
+      UI.songBytes.fill(true);
+      UI.songTrackShownAt = performance.now() - 1000;
+      this.r = 0;
+      Clara.erasePixels(true);
+      this.enterS7();
+    }
+  },
+};
+
+/* =====================================================================
+   ENDING (spec 10): the song, her characters, the final comment, replay
+   ===================================================================== */
+const FINAL_COMMENT = ["// thank you for playing", "// with me.", "//", "// また、あした。"];
+
+// Her headphones, left on the floor where she stood (playground only)
+// The same shape she wore, standing as if an invisible Clara were still inside it
+const HEADPHONES = [
+  ".........oooooooooo.........",
+  ".......ooppppppppppoo.......",
+  "......oppooooooooooppo......",
+  ".....opoo..........oopo.....",
+  "....opo..............opo....",
+  "....opo..............opo....",
+  "...opo................opo...",
+  ".ooopo................opooo.",
+  "oPPppo................oppPPo",
+  "oPpppo................opppPo",
+  "oPpppo................opppPo",
+  "oPpppo................opppPo",
+  "oPPppo................oppPPo",
+  ".oooo..................oooo.",
+];
+
+// Playground toggles: number key → part of the song
+const PLAYGROUND_PARTS = [
+  { key: "1", name: "drums", bus: "drums" },
+  { key: "2", name: "bass", bus: "bass" },
+  { key: "3", name: "keys", bus: "keys" },
+  { key: "4", name: "crackle", bus: "crackle" },
+  { key: "5", name: "clara", bus: "clara" },
+  { key: "6", name: "your jam", bus: null },
+];
+
+const Ending = {
+  s7At: 0,
+  songOn: false,
+  lateNotes: 0,
+  fadeStart: 0,
+  replayReady: false,
+  played: new Array(16).fill(false),   // song slots reached by the playback
+  charAt: new Array(16).fill(0),       // when each slot's character appeared
+  comment: null,
+
+  onSongStart() {
+    this.songOn = true;
+    this.fadeStart = 0;
+    this.replayReady = false;
+    this.lateNotes = 0;
+    this.played.fill(false);
+  },
+  onSongRestart() {
+    this.revealChar(15);
+    this.lateNotes = 0;
+  },
+  revealChar(i) {
+    if (i >= 0 && i < 16 && !this.charAt[i]) this.charAt[i] = performance.now();
+  },
+  onBar(bar) {
+    if (!this.songOn || bar < 0 || bar > 15) return;
+    this.played[bar] = true;
+    this.revealChar(bar - 1);              // a slot's character appears when its bar is done
+    if (bar === 2 && !this.comment) this.startComment();
+  },
+  // The song has played once: "hello? anyone..." stays on screen and the two choices appear
+  onSongEnd() {
+    this.revealChar(15);
+    this.songOn = false;
+    Story.after(2, () => { this.replayReady = true; });   // let the last chord ring first
+  },
+  playground: false,
+  headphonesAt: 0,
+  lastBlip: 0,
+
+  // Listen again: the song once more, then the fade
+  replay() {
+    if (!this.replayReady) return;
+    this.replayReady = false;
+    Audio.loopForever = false;
+    Audio.pendingSongStart = true;
+  },
+
+  // Stay and play: her song loops forever; parts can be switched on and off
+  startPlayground() {
+    if (!this.replayReady) return;
+    this.replayReady = false;
+    this.playground = true;
+    this.headphonesAt = performance.now();
+    for (const part of PLAYGROUND_PARTS) if (part.bus) Audio.bus[part.bus].mute = false;
+    Audio.replayJam = true;
+    Audio.loopForever = true;
+    Audio.pendingSongStart = true;
+  },
+
+  toggle(index) {
+    const part = PLAYGROUND_PARTS[index];
+    if (!part) return;
+    if (part.bus) Audio.bus[part.bus].mute = !Audio.bus[part.bus].mute;
+    else Audio.replayJam = !Audio.replayJam;
+  },
+
+  partOn(part) {
+    return part.bus ? !Audio.bus[part.bus].mute : Audio.replayJam;
+  },
+
+  // Which choice a click or tap lands on: the left half listens, the right half plays
+  choiceAt(e) {
+    const r = canvas.getBoundingClientRect();
+    const x = ((e.clientX - r.left) / r.width) * CONFIG.W;
+    const y = ((e.clientY - r.top) / r.height) * CONFIG.H;
+    if (!this.replayReady || y < 140 || y > 166) return null;
+    return x < CONFIG.W / 2 ? "listen" : "play";
+  },
+
+  drawHeadphones(now) {
+    if (!this.playground) return;
+    const pal = { o: "#2a2440", p: "#ff7fa8", P: "#d9578a" };
+    const s = 3;
+    const x0 = 240 - (HEADPHONES[0].length * s) / 2;
+    // Standing on the floor line, bopping on every beat while the song plays
+    const bop = Audio.songMode ? [-3, -2, -1, 0][UI.step % 4] : 0;
+    const y0 = 201 - HEADPHONES.length * s + bop;
+    ctx.globalAlpha = Math.min(1, (now - this.headphonesAt) / 1500);
+    HEADPHONES.forEach((row, y) => {
+      for (let x = 0; x < row.length; x++) if (pal[row[x]]) rect(x0 + x * s, y0 + y * s, s, s, pal[row[x]]);
+    });
+    ctx.globalAlpha = 1;
+  },
+
+  drawToggles() {
+    if (!this.playground) return;
+    ctx.font = `10px ${CONFIG.font}`;
+    const labels = PLAYGROUND_PARTS.map((p) => `${p.key} ${p.name}`);
+    const gap = 12;
+    const widths = labels.map((l) => ctx.measureText(l).width);
+    let x = Math.round(240 - (widths.reduce((a, b) => a + b, 0) + gap * (labels.length - 1)) / 2);
+    this.toggleRects = [];
+    PLAYGROUND_PARTS.forEach((part, i) => {
+      text(labels[i], x, 257, this.partOn(part) ? PAL.textDim : PAL.border, 10);
+      ctx.font = `10px ${CONFIG.font}`;
+      this.toggleRects.push({ x: x - gap / 2, w: widths[i] + gap, i });
+      x += widths[i] + gap;
+    });
+  },
+
+  // On phones there are no number keys: tap a toggle's label instead
+  toggleAt(e) {
+    if (!this.playground || !this.toggleRects) return -1;
+    const r = canvas.getBoundingClientRect();
+    const x = ((e.clientX - r.left) / r.width) * CONFIG.W;
+    const y = ((e.clientY - r.top) / r.height) * CONFIG.H;
+    if (y < 253 || y > 270) return -1;
+    const hit = this.toggleRects.find((t) => x >= t.x && x < t.x + t.w);
+    return hit ? hit.i : -1;
+  },
+
+  // The comment types out slowly, with the softest blip
+  startComment() {
+    ctx.font = `12px ${CONFIG.font}`;
+    const widest = Math.max(...FINAL_COMMENT.map((l) => ctx.measureText(l).width));
+    this.comment = { x: Math.min(316, Math.floor(474 - widest)), shown: 0, total: FINAL_COMMENT.join("\n").length, next: performance.now() };
+  },
+  updateComment(now) {
+    const c = this.comment;
+    if (!c) return;
+    const all = FINAL_COMMENT.join("\n");
+    while (c.shown < c.total && now >= c.next) {
+      const ch = all[c.shown++];
+      c.next += ch === "\n" ? 400 : 55;
+      // One soft blip at most every 45 ms (two at the same instant would clash on her one voice)
+      const t = performance.now();
+      if (ch !== " " && ch !== "\n" && Audio.ready && t - this.lastBlip >= 45) {
+        this.lastBlip = t;
+        Audio.voice.volume.value = -40;
+        Audio.voice.triggerAttackRelease("A5", "64n", Tone.now());
+      }
+    }
+  },
+  drawComment() {
+    const c = this.comment;
+    if (!c) return;
+    let left = c.shown;
+    FINAL_COMMENT.forEach((line, i) => {
+      if (left <= 0) return;
+      text(line.slice(0, left), c.x, 24 + i * 14, PAL.textDim, 12);
+      left -= line.length + 1;
+    });
+  },
+
+  // Everything but the comment fades to black after the song
+  draw(now) {
+    this.updateComment(now);
+    if (this.fadeStart) {
+      ctx.globalAlpha = Math.min(1, (now - this.fadeStart) / 6000);
+      rect(0, 0, CONFIG.W, CONFIG.H, PAL.bg);
+      ctx.globalAlpha = 1;
+    }
+    this.drawComment();
+    if (this.replayReady) {
+      text("[ space ]  listen again", 165, 150, PAL.textDim, 10, "center");
+      text("[ p ]  stay and play", 315, 150, PAL.textDim, 10, "center");
+    }
+  },
+};
+
+/* Reactions (spec 8, R1–R6): each fires at most once, only when the moment is clear. */
+const REACTIONS = {
+  R1: { text: "Ooh, I like that one. Let me try." },
+  R2: { text: "Okay, okay! Show-off.", anim: "spin" },
+  R3: { text: "You don’t have to play. Listening counts too.", anim: "listen" },
+  R4: { text: "Up there? Okay, let’s fly.", anim: "spin" },
+  R5: { text: "Ooh, low and moody. Very cool.", anim: "bob" },
+  R6: { text: "Ha. You sound like me." },
+};
+
+const Reactions = {
+  fired: {},
+  pending: {},      // id → Transport seconds when it qualified
+  silentTurns: 0,
+  lastKeys: [],
+
+  reset() {
+    this.fired = {};
+    this.pending = {};
+    this.silentTurns = 0;
+    this.lastKeys = [];
+  },
+
+  flag(id) {
+    if (!this.fired[id] && this.pending[id] === undefined) this.pending[id] = Tone.getTransport().seconds;
+  },
+
+  onNote(index) {
+    this.lastKeys.push(index);
+    if (this.lastKeys.length > 4) this.lastKeys.shift();
+    if (this.lastKeys.length === 4 && this.lastKeys.every((k) => k === index)) this.flag("R6");
+  },
+
+  onBarEnd(notes) {
+    if (notes.length >= 12) this.flag("R2");
+    if (notes.filter((n) => n.ladderIndex >= 6).length >= 3) this.flag("R4");
+    if (notes.filter((n) => n.ladderIndex <= 1).length >= 3) this.flag("R5");
+  },
+
+  onPlayerTurnEnded(count) {
+    this.silentTurns = count === 0 ? this.silentTurns + 1 : 0;
+    if (this.silentTurns >= 2) this.flag("R3");
+  },
+
+  tryFire(beat) {
+    const now = Tone.getTransport().seconds;
+    for (const id of Object.keys(this.pending)) {
+      if (now - this.pending[id] > 3) delete this.pending[id];   // a reaction only makes sense right away
+    }
+    const ids = Object.keys(this.pending).sort();
+    if (!ids.length || Dialogue.busy()) return;
+    if (Dialogue.clock - Dialogue.lastDone < 8000) return;
+    const jam = UI.bar - Audio.jamStartBar;
+    if (jam < 0 || jam >= CONFIG.jamBars - 3 || [7, 8, 15, 16].includes(jam)) return;   // keep clear of J2, J3 and the favor
+    const id = ids[0];
+    delete this.pending[id];
+    this.fired[id] = true;
+    const r = REACTIONS[id];
+    Dialogue.say(r.text);
+    if (r.anim) Dance.override = { anim: r.anim, untilBeat: beat + 4 };
+  },
+};
+
+async function begin() {
+  if (Story.stage !== "S0") return;
+  Story.stage = "starting";
+  // iPhones mute web audio in silent mode unless the page says it plays media
+  if (navigator.audioSession) {
+    try { navigator.audioSession.type = "playback"; } catch (e) {}
+  }
+  await Tone.start();          // must run inside the user's click or keypress
+  Tone.getContext().lookAhead = CONFIG.lookAhead;
+  Audio.init();
+  Audio.setClaraEcho(CONFIG.claraEcho.alone);
+  Story.enterS1();
+  Tone.getTransport().start("+0.1");
+}
+
+/* =====================================================================
+   PLAYER (spec 5)
+   ===================================================================== */
+const KEY_CODES = ["KeyA", "KeyS", "KeyD", "KeyF", "KeyG", "KeyH", "KeyJ", "KeyK"];
+
+const Player = {
+  held: {},     // key index → the note it is holding
+  jamRecording: [],   // the 16 bars of S4, replayed in the final song (spec 5.4)
+  notes: [],    // every note played: { bar, step, ladderIndex }
+  nextId: 1,
+
+  // Audio time of a Transport tick, including the same swing the Transport applies,
+  // so a snapped note lands exactly on the groove.
+  timeAtTick(tick, refTick, refTime) {
+    const T = Tone.getTransport();
+    const ppq = T.PPQ;
+    const secPerTick = 60 / (T.bpm.value * ppq);
+    let t = refTime + (tick - refTick) * secPerTick;
+    if (T.swing > 0 && tick % ppq !== 0) {
+      const progress = (tick % ppq) / ppq;
+      t += (ppq / 3) * secPerTick * Math.sin(progress * Math.PI) * T.swing;
+    }
+    return t;
+  },
+
+  press(index) {
+    if (!Audio.ready || Story.stage === "S0" || Story.stage === "starting") return;
+    if (this.held[index]) return;
+
+    const T = Tone.getTransport();
+    const now = Tone.now();
+    const s16 = T.PPQ / 4;
+    let playTime = now;
+    let soundTick = null;
+    let recordTick = null;
+
+    // Gentle quantization (spec 5.2)
+    if (T.state === "started" && Story.stage !== "S2") {
+      const ticks = T.getTicksAtTime(now);
+      const nextTick = Math.ceil(ticks / s16) * s16;
+      const nextTime = this.timeAtTick(nextTick, ticks, now);
+      if (nextTime >= now && nextTime - now < CONFIG.quantizeWindow) {
+        playTime = nextTime;
+        soundTick = nextTick;
+        recordTick = nextTick;
+      } else {
+        soundTick = ticks;
+        recordTick = Math.round(ticks / s16) * s16;
+      }
+    }
+
+    // The note comes from the ladder of the chord sounding when it plays
+    let chordIndex = UI.chordIndex;
+    let bar = UI.bar;
+    let step = UI.step;
+    if (soundTick !== null) {
+      const soundBar = Math.floor(Math.floor(soundTick / s16) / 16) - Audio.barZero;
+      chordIndex = mod(soundBar, 4);
+      const rec16 = Math.round(recordTick / s16);
+      bar = Math.floor(rec16 / 16) - Audio.barZero;
+      step = rec16 % 16;
+    }
+    const pitch = CHORDS[chordIndex].ladder[index];
+
+    Audio.playerLead.triggerAttack(pitch, playTime, 0.7);
+    const id = this.nextId++;
+    this.held[index] = { pitch, id, time: playTime };
+    this.notes.push({ bar, step, ladderIndex: index, t: playTime });
+    if (Story.stage === "S4" && Audio.jamStartBar !== null) {
+      // Rounds 2–5 of the jam (16 bars) become the player's part of the final song
+      const jamBar = bar - Audio.jamStartBar;
+      if (jamBar >= 4 && jamBar < 20) this.jamRecording.push({ songBar: jamBar - 4, step, ladderIndex: index });
+    }
+    Story.onPlayerNote(index);
+
+    // Auto-release a note held longer than 2 s
+    setTimeout(() => {
+      if (this.held[index] && this.held[index].id === id) this.release(index);
+    }, 2000 + Math.max(0, playTime - now) * 1000);
+
+    Tone.getDraw().schedule(() => FX.noteVisual(index), playTime);
+  },
+
+  release(index) {
+    const h = this.held[index];
+    if (!h) return;
+    delete this.held[index];
+    const t = Math.max(Tone.now(), h.time + 0.05);
+    Audio.playerLead.triggerRelease(h.pitch, t);
+  },
+
+  releaseAll() {
+    for (const index of Object.keys(this.held)) this.release(Number(index));
+  },
+};
+
+
+/* =====================================================================
+   CLARA (spec 6)
+   ===================================================================== */
+const SPRITE_FRAMES = {
+  front0: [
+    "................................",
+    "................................",
+    "...........oooooooooo...........",
+    ".........ooppppppppppoo.........",
+    "........opphhhhhhhhhhppo........",
+    ".......ophhhhhhhhhhhhhhpo.......",
+    "......ophhhhhhhhhhhhhhhhpo......",
+    "......opHhhhhhhhhhhhhhhHpo......",
+    ".....opHhhhhhhhhhhhhhhhhHpo.....",
+    "...ooophhhhhhhhhhhhhhhhhhpooo...",
+    "..oPPpphhhHhhhhhhhhhhHhhhppPPo..",
+    "..oPppphhhhshhshhshhshhhhpppPo..",
+    "..oPppphhsseesssssseesshhpppPo..",
+    "..oPppphhsseesssssseesshhpppPo..",
+    "..oPPpphHsccssssssssccsHhppPPo..",
+    "...ooohhHssssssSSssssssHhhooo...",
+    "......ohHHssssssssssssHHho......",
+    "......ohhhHoSSSSSSSSoHhhho......",
+    ".......ooooWWWSSSSWWWoooo.......",
+    "......oWWWwwwwwwwwwwwwWWWo......",
+    ".....owwwwwwwwwwwwwwwwwwwwo.....",
+    "....owwWwwwwwwpppppwwwwwWwwo....",
+    "...owwwoWwwwwwpwwwpwwwwWowwwo...",
+    "...owwwoWwwwwwpwwwpwwwwWowwwo...",
+    "...owwwoWwwwwppwwppwwwwWowwwo...",
+    "...oWwwoWwwwwppwwppwwwwWowwWo...",
+    "...oWWWoWWwwwwwwwwwwwwWWoWWWo...",
+    "...oooooWWWWWWWWWWWWWWWWooooo...",
+    ".......oooooooooooooooooo.......",
+    "..........okkko..okkko..........",
+    "..........okkko..okkko..........",
+    "..........ooooo..ooooo..........",
+  ],
+  front1: [
+    "................................",
+    "................................",
+    "............oooooooooo..........",
+    "..........ooppppppppppoo........",
+    ".........opphhhhhhhhhhppo.......",
+    "........ophhhhhhhhhhhhhhpo......",
+    ".......ophhhhhhhhhhhhhhhhpo.....",
+    ".......opHhhhhhhhhhhhhhhHpo.....",
+    "......opHhhhhhhhhhhhhhhhhHpo....",
+    "....ooophhhhhhhhhhhhhhhhhhpooo..",
+    "...oPPpphhhHhhhhhhhhhhHhhhppPPo.",
+    "...oPppphhhhshhshhshhshhhhpppPo.",
+    "...oPppphhsseesssssseesshhpppPo.",
+    "...oPppphhsseesssssseesshhpppPo.",
+    "...oPPpphHsccssssssssccsHhppPPo.",
+    "....ooohhHssssssSSssssssHhhooo..",
+    ".......ohHHssssssssssssHHho.....",
+    ".......ohhhHoSSSSSSSSoHhhho.....",
+    "........ooooWWWSSSSWWWoooo......",
+    "......oWWWwwwwwwwwwwwwWWWo......",
+    ".....owwwwwwwwwwwwwwwwwwwwo.....",
+    "....owwWwwwwwwpppppwwwwwWwwo....",
+    "...owwwoWwwwwwpwwwpwwwwWowwwo...",
+    "...owwwoWwwwwwpwwwpwwwwWowwwo...",
+    "...owwwoWwwwwppwwppwwwwWowwwo...",
+    "...oWwwoWwwwwppwwppwwwwWowwWo...",
+    "...oWWWoWWwwwwwwwwwwwwWWoWWWo...",
+    "...oooooWWWWWWWWWWWWWWWWooooo...",
+    ".......oooooooooooooooooo.......",
+    "..........okkko..okkko..........",
+    "..........okkko..okkko..........",
+    "..........ooooo..ooooo..........",
+  ],
+  smile: [
+    "................................",
+    "................................",
+    "...........oooooooooo...........",
+    ".........ooppppppppppoo.........",
+    "........opphhhhhhhhhhppo........",
+    ".......ophhhhhhhhhhhhhhpo.......",
+    "......ophhhhhhhhhhhhhhhhpo......",
+    "......opHhhhhhhhhhhhhhhHpo......",
+    ".....opHhhhhhhhhhhhhhhhhHpo.....",
+    "...ooophhhhhhhhhhhhhhhhhhpooo...",
+    "..oPPpphhhHhhhhhhhhhhHhhhppPPo..",
+    "..oPppphhhhshhshhshhshhhhpppPo..",
+    "..oPppphhsseesssssseesshhpppPo..",
+    "..oPppphhsessessssesseshhpppPo..",
+    "..oPPpphHsccssssssssccsHhppPPo..",
+    "...ooohhHssssssSSssssssHhhooo...",
+    "......ohHHssssssssssssHHho......",
+    "......ohhhHoSSSSSSSSoHhhho......",
+    ".......ooooWWWSSSSWWWoooo.......",
+    "......oWWWwwwwwwwwwwwwWWWo......",
+    ".....owwwwwwwwwwwwwwwwwwwwo.....",
+    "....owwWwwwwwwpppppwwwwwWwwo....",
+    "...owwwoWwwwwwpwwwpwwwwWowwwo...",
+    "...owwwoWwwwwwpwwwpwwwwWowwwo...",
+    "...owwwoWwwwwppwwppwwwwWowwwo...",
+    "...oWwwoWwwwwppwwppwwwwWowwWo...",
+    "...oWWWoWWwwwwwwwwwwwwWWoWWWo...",
+    "...oooooWWWWWWWWWWWWWWWWooooo...",
+    ".......oooooooooooooooooo.......",
+    "..........okkko..okkko..........",
+    "..........okkko..okkko..........",
+    "..........ooooo..ooooo..........",
+  ],
+  listen: [
+    "................................",
+    "................................",
+    "................................",
+    "..........oooooooooo............",
+    "........ooppppppppppoo..........",
+    ".......opphhhhhhhhhhppo.........",
+    "......ophhhhhhhhhhhhhhpo........",
+    ".....ophhhhhhhhhhhhhhhhpo.......",
+    ".....opHhhhhhhhhhhhhhhHpo.......",
+    "....opHhhhhhhhhhhhhhhhhHpo......",
+    "..ooophhhhhhhhhhhhhhhhhhpooo....",
+    ".oPPpphhhHhhhhhhhhhhHhhhppPPo...",
+    ".oPppphhhhshhshhshhshhhhpppPo...",
+    ".oPppphhsssssssssssssshhpppPo...",
+    ".oPppphhsseesssssseesshhpppPo...",
+    ".oPPpphHsceesssssseecsHhppPPo...",
+    "..ooohhHssssssSSssssssHhhooo....",
+    ".....ohHHssssssssssssHHho.......",
+    ".....ohhhHoSSSSSSSSoHhhho.......",
+    "......ooooWWWSSSSWWWooooWo......",
+    ".....owwwwwwwwwwwwwwwwwwwwo.....",
+    "....owwWwwwwwwpppppwwwwwWwwo....",
+    "...owwwoWwwwwwpwwwpwwwwWowwwo...",
+    "...owwwoWwwwwwpwwwpwwwwWowwwo...",
+    "...owwwoWwwwwppwwppwwwwWowwwo...",
+    "...oWwwoWwwwwppwwppwwwwWowwWo...",
+    "...oWWWoWWwwwwwwwwwwwwWWoWWWo...",
+    "...oooooWWWWWWWWWWWWWWWWooooo...",
+    ".......oooooooooooooooooo.......",
+    "..........okkko..okkko..........",
+    "..........okkko..okkko..........",
+    "..........ooooo..ooooo..........",
+  ],
+  back0: [
+    "................................",
+    "................................",
+    "...........oooooooooo...........",
+    ".........ooppppppppppoo.........",
+    "........opphhhhhhhhhhppo........",
+    ".......ophhhhhhhhhhhhhhpo.......",
+    "......ophhhhhhhhhhhhhhhhpo......",
+    "......ophhhhhhhhhhhhhhhhpo......",
+    ".....ophhhhhhhhhhhhhhhhhhpo.....",
+    "...ooopHhhhhhhhhhhhhhhhhHpooo...",
+    "..oPPppHhhhhhhhhhhhhhhhhHppPPo..",
+    "..oPpppHhhhhhhhhhhhhhhhhHpppPo..",
+    "..oPpppHhhhhhhhhhhhhhhhhHpppPo..",
+    "..oPpppHhhhhhhhhhhhhhhhhHpppPo..",
+    "..oPPppHhhhhhhhhhhhhhhhhHppPPo..",
+    "...oooHhhhhhhhhhhhhhhhhhhHooo...",
+    "......oHhhhhhhhhhhhhhhhhHo......",
+    "......oHHHHHHHHHHHHHHHHHHo......",
+    ".......ooooWWWHHHHWWWoooo.......",
+    "......oWWWwwwwwwwwwwwwWWWo......",
+    ".....owwwwwwwwwwwwwwwwwwwwo.....",
+    "....owwWwwwwwwwwwwwwwwwwWwwo....",
+    "...owwwoWwwwwwwwwwwwwwwWowwwo...",
+    "...owwwoWwwwwwwwwwwwwwwWowwwo...",
+    "...owwwoWwwwwwwwwwwwwwwWowwwo...",
+    "...oWwwoWwwwwwwwwwwwwwwWowwWo...",
+    "...oWWWoWWwwwwwwwwwwwwWWoWWWo...",
+    "...oooooWWWWWWWWWWWWWWWWooooo...",
+    ".......oooooooooooooooooo.......",
+    "..........okkko..okkko..........",
+    "..........okkko..okkko..........",
+    "..........ooooo..ooooo..........",
+  ],
+  back1: [
+    "................................",
+    "................................",
+    "............oooooooooo..........",
+    "..........ooppppppppppoo........",
+    ".........opphhhhhhhhhhppo.......",
+    "........ophhhhhhhhhhhhhhpo......",
+    ".......ophhhhhhhhhhhhhhhhpo.....",
+    ".......ophhhhhhhhhhhhhhhhpo.....",
+    "......ophhhhhhhhhhhhhhhhhhpo....",
+    "....ooopHhhhhhhhhhhhhhhhhHpooo..",
+    "...oPPppHhhhhhhhhhhhhhhhhHppPPo.",
+    "...oPpppHhhhhhhhhhhhhhhhhHpppPo.",
+    "...oPpppHhhhhhhhhhhhhhhhhHpppPo.",
+    "...oPpppHhhhhhhhhhhhhhhhhHpppPo.",
+    "...oPPppHhhhhhhhhhhhhhhhhHppPPo.",
+    "....oooHhhhhhhhhhhhhhhhhhhHooo..",
+    ".......oHhhhhhhhhhhhhhhhhHo.....",
+    ".......oHHHHHHHHHHHHHHHHHHo.....",
+    "........ooooWWWHHHHWWWoooo......",
+    "......oWWWwwwwwwwwwwwwWWWo......",
+    ".....owwwwwwwwwwwwwwwwwwwwo.....",
+    "....owwWwwwwwwwwwwwwwwwwWwwo....",
+    "...owwwoWwwwwwwwwwwwwwwWowwwo...",
+    "...owwwoWwwwwwwwwwwwwwwWowwwo...",
+    "...owwwoWwwwwwwwwwwwwwwWowwwo...",
+    "...oWwwoWwwwwwwwwwwwwwwWowwWo...",
+    "...oWWWoWWwwwwwwwwwwwwWWoWWWo...",
+    "...oooooWWWWWWWWWWWWWWWWooooo...",
+    ".......oooooooooooooooooo.......",
+    "..........okkko..okkko..........",
+    "..........okkko..okkko..........",
+    "..........ooooo..ooooo..........",
+  ],
+  threeq: [
+    "................................",
+    "................................",
+    "...........oooooooooo...........",
+    ".........ooppppppppppoo.........",
+    "........opphhhhhhhhhhppo........",
+    ".......ophhhhhhhhhhhhhhpo.......",
+    "......ophhhhhhhhhhhhhhhhpo......",
+    "......opHhhhhhhhhhhhhhhHpo......",
+    ".....opHhhhhhhhhhhhhhhhhHpo.....",
+    "...ooophhhhhhhhhhhhhhhhhhpooo...",
+    "..oPPpphhhHhhhhhhhhhhHhhhppPPo..",
+    "..oPppphhhhhhsshsshsshshhpppPo..",
+    "..oPppphhhhhseesssssseehhpppPo..",
+    "..oPppphhhhhseesssssseehhpppPo..",
+    "..oPPpphHhhhccsssssssscHhppPPo..",
+    "...ooohhHhhhsssssSSssssHhhooo...",
+    "......ohHHHHsssssssssssHho......",
+    "......ohhhhohSSSSSSSSShhho......",
+    ".......ooooWWWSSSSWWWoooo.......",
+    "......oWWWwwwwwwwwwwwwWWWo......",
+    ".....owwwwwwwwwwwwwwwwwwwwo.....",
+    "....owwWwwwwwwpppppwwwwwWwwo....",
+    "...owwwoWwwwwwpwwwpwwwwWowwwo...",
+    "...owwwoWwwwwwpwwwpwwwwWowwwo...",
+    "...owwwoWwwwwppwwppwwwwWowwwo...",
+    "...oWwwoWwwwwppwwppwwwwWowwWo...",
+    "...oWWWoWWwwwwwwwwwwwwWWoWWWo...",
+    "...oooooWWWWWWWWWWWWWWWWooooo...",
+    ".......oooooooooooooooooo.......",
+    "..........okkko..okkko..........",
+    "..........okkko..okkko..........",
+    "..........ooooo..ooooo..........",
+  ],
+  bob1: [
+    "................................",
+    "................................",
+    "................................",
+    "...........oooooooooo...........",
+    ".........ooppppppppppoo.........",
+    "........opphhhhhhhhhhppo........",
+    ".......ophhhhhhhhhhhhhhpo.......",
+    "......ophhhhhhhhhhhhhhhhpo......",
+    "......opHhhhhhhhhhhhhhhHpo......",
+    ".....opHhhhhhhhhhhhhhhhhHpo.....",
+    "...ooophhhhhhhhhhhhhhhhhhpooo...",
+    "..oPPpphhhHhhhhhhhhhhHhhhppPPo..",
+    "..oPppphhhhshhshhshhshhhhpppPo..",
+    "..oPppphhsseesssssseesshhpppPo..",
+    "..oPppphhsseesssssseesshhpppPo..",
+    "..oPPpphHsccssssssssccsHhppPPo..",
+    "...ooohhHssssssSSssssssHhhooo...",
+    "......ohHHssssssssssssHHho......",
+    "......ohhhHoSSSSSSSSoHhhho......",
+    ".......ooooWWWSSSSWWWoooo.......",
+    "......oWWWwwwwwwwwwwwwWWWo......",
+    ".....owwwwwwwwwwwwwwwwwwwwo.....",
+    "....owwWwwwwwwpppppwwwwwWwwo....",
+    "...owwwoWwwwwwpwwwpwwwwWowwwo...",
+    "...owwwoWwwwwwpwwwpwwwwWowwwo...",
+    "...owwwoWwwwwppwwppwwwwWowwwo...",
+    "...oWwwoWwwwwppwwppwwwwWowwWo...",
+    "...oWWWoWWwwwwwwwwwwwwWWoWWWo...",
+    "...oooooWWWWWWWWWWWWWWWWooooo...",
+    ".......oooooooooooooooooo.......",
+    "..........okkko..okkko..........",
+    "..........ooooo..ooooo..........",
+  ],
+  dance0: [
+    "................................",
+    "................................",
+    ".........oooooooooo.............",
+    ".......ooppppppppppoo...........",
+    "......opphhhhhhhhhhppo..........",
+    ".....ophhhhhhhhhhhhhhpo.........",
+    "....ophhhhhhhhhhhhhhhhpo........",
+    "....opHhhhhhhhhhhhhhhHpo........",
+    "...opHhhhhhhhhhhhhhhhhHpo.......",
+    ".ooophhhhhhhhhhhhhhhhhhpooo.....",
+    "oPPpphhhHhhhhhhhhhhHhhhppPPo....",
+    "oPppphhhhshhshhshhshhhhpppPo....",
+    "oPppphhsseesssssseesshhpppPo....",
+    "oPppphhsseesssssseesshhpppPo....",
+    "oPPpphHsccssssssssccsHhppPPo....",
+    ".ooohhHssssssSSssssssHhhooo.....",
+    "....ohHHssssssssssssHHho........",
+    "....ohhhHoSSSSSSSSoHhhho........",
+    ".....ooooWWWSSSSWWWoooo.........",
+    ".....oWWWwwwwwwwwwwwwWWWo.......",
+    "....owwwwwwwwwwwwwwwwwwwwo......",
+    "...owwWwwwwwwpppppwwwwwWwwo.....",
+    "..owwwoWwwwwwpwwwpwwwwWowwwo....",
+    "..owwwoWwwwwwpwwwpwwwwWowwwo....",
+    "..owwwoWwwwwppwwppwwwwWowwwo....",
+    "..oWwwoWwwwwppwwppwwwwWowwWo....",
+    "..oWWWoWWwwwwwwwwwwwwWWoWWWo....",
+    "..oooooWWWWWWWWWWWWWWWWooooo....",
+    "......oooooooooooooooooo........",
+    ".........okkko..okkko...........",
+    ".........okkko..okkko...........",
+    ".........ooooo..ooooo...........",
+  ],
+  dance1: [
+    "................................",
+    "...........oooooooooo...........",
+    ".........ooppppppppppoo.........",
+    "........opphhhhhhhhhhppo........",
+    ".......ophhhhhhhhhhhhhhpo.......",
+    "......ophhhhhhhhhhhhhhhhpo......",
+    "......opHhhhhhhhhhhhhhhHpo......",
+    ".....opHhhhhhhhhhhhhhhhhHpo.....",
+    "...ooophhhhhhhhhhhhhhhhhhpooo...",
+    "..oPPpphhhHhhhhhhhhhhHhhhppPPo..",
+    ".oooppphhhhshhshhshhshhhhpppooo.",
+    "owwwopphhsseesssssseesshhppowwwo",
+    "owwwopphhsessessssesseshhppowwwo",
+    "oWwwopphHsccssssssssccsHhppowwWo",
+    "oWwwoohhHssssssSSssssssHhhoowwWo",
+    ".owwwoohHHssssssssssssHHhoowwwo.",
+    ".oWwwoohhhHoSSSSSSSSoHhhhoowwWo.",
+    "..owwwoooooWWWSSSSWWWooooowwwo..",
+    "..oWwwwo................owwwWo..",
+    "...oWwwwwWwwwwwwwwwwwwWwwwwWo...",
+    "....oWwwwwwwwwwwwwwwwwwwwwWo....",
+    ".....oWwwwwwwwpppppwwwwwwWo.....",
+    "......oWwwwwwwpwwwpwwwwwWo......",
+    ".......oWwwwwwpwwwpwwwwWo.......",
+    ".......oWwwwwppwwppwwwwWo.......",
+    ".......oWwwwwppwwppwwwwWo.......",
+    ".......oWWwwwwwwwwwwwwWWo.......",
+    ".......oWWWWWWWWWWWWWWWWo.......",
+    ".......oooooooooooooooooo.......",
+    "..........okkko..okkko..........",
+    "..........okkko..okkko..........",
+    "..........ooooo..ooooo..........",
+  ],
+  dance2: [
+    "................................",
+    "................................",
+    ".............oooooooooo.........",
+    "...........ooppppppppppoo.......",
+    "..........opphhhhhhhhhhppo......",
+    ".........ophhhhhhhhhhhhhhpo.....",
+    "........ophhhhhhhhhhhhhhhhpo....",
+    "........opHhhhhhhhhhhhhhhHpo....",
+    ".......opHhhhhhhhhhhhhhhhhHpo...",
+    ".....ooophhhhhhhhhhhhhhhhhhpooo.",
+    "....oPPpphhhHhhhhhhhhhhHhhhppPPo",
+    "....oPppphhhhshhshhshhshhhhpppPo",
+    "....oPppphhsseesssssseesshhpppPo",
+    "....oPppphhsseesssssseesshhpppPo",
+    "....oPPpphHsccssssssssccsHhppPPo",
+    ".....ooohhHssssssSSssssssHhhooo.",
+    "........ohHHssssssssssssHHho....",
+    "........ohhhHoSSSSSSSSoHhhho....",
+    ".........ooooWWWSSSSWWWoooo.....",
+    ".......oWWWwwwwwwwwwwwwWWWo.....",
+    "......owwwwwwwwwwwwwwwwwwwwo....",
+    ".....owwWwwwwwwpppppwwwwwWwwo...",
+    "....owwwoWwwwwwpwwwpwwwwWowwwo..",
+    "....owwwoWwwwwwpwwwpwwwwWowwwo..",
+    "....owwwoWwwwwppwwppwwwwWowwwo..",
+    "....oWwwoWwwwwppwwppwwwwWowwWo..",
+    "....oWWWoWWwwwwwwwwwwwwWWoWWWo..",
+    "....oooooWWWWWWWWWWWWWWWWooooo..",
+    "........oooooooooooooooooo......",
+    "...........okkko..okkko.........",
+    "...........okkko..okkko.........",
+    "...........ooooo..ooooo.........",
+  ],
+  dance3: [
+    "................................",
+    "...........oooooooooo...........",
+    ".........ooppppppppppoo.........",
+    "........opphhhhhhhhhhppo........",
+    ".......ophhhhhhhhhhhhhhpo.......",
+    "......ophhhhhhhhhhhhhhhhpo......",
+    "......opHhhhhhhhhhhhhhhHpo......",
+    ".....opHhhhhhhhhhhhhhhhhHpo.....",
+    "...ooophhhhhhhhhhhhhhhhhhpooo...",
+    "..oPPpphhhHhhhhhhhhhhHhhhppPPo..",
+    ".oooppphhhhshhshhshhshhhhpppooo.",
+    "owwwopphhsseesssssseesshhppowwwo",
+    "owwwopphhsseesssssseesshhppowwwo",
+    "oWwwopphHsccssssssssccsHhppowwWo",
+    "oWwwoohhHssssssSSssssssHhhoowwWo",
+    ".owwwoohHHssssssssssssHHhoowwwo.",
+    ".oWwwoohhhHoSSSSSSSSoHhhhoowwWo.",
+    "..owwwoooooWWWSSSSWWWooooowwwo..",
+    "..oWwwwo................owwwWo..",
+    "...oWwwwwWwwwwwwwwwwwwWwwwwWo...",
+    "....oWwwwwwwwwwwwwwwwwwwwwWo....",
+    ".....oWwwwwwwwpppppwwwwwwWo.....",
+    "......oWwwwwwwpwwwpwwwwwWo......",
+    ".......oWwwwwwpwwwpwwwwWo.......",
+    ".......oWwwwwppwwppwwwwWo.......",
+    ".......oWwwwwppwwppwwwwWo.......",
+    ".......oWWwwwwwwwwwwwwWWo.......",
+    ".......oWWWWWWWWWWWWWWWWo.......",
+    ".......oooooooooooooooooo.......",
+    "..........okkko..okkko..........",
+    "..........okkko..okkko..........",
+    "..........ooooo..ooooo..........",
+  ],
+};
+// Head offset (sprite pixels) for frames that can blink and talk; others have no face overlays
+const FACE_OFFSET = {smile: [0, 0], listen: [-1, 1], front0: [0, 0], front1: [1, 0], bob1: [0, 1], dance0: [-2, 0], dance2: [2, 0], dance3: [0, -1]};
+
+// Closed or lowered eyes: these frames talk but never blink
+const NO_BLINK = new Set(["smile", "listen"]);
+
+const SPRITE_COLORS = {
+  o: "#2a2440", h: "#b49ae6", H: "#8a6fc4", s: "#ffe0cc", S: "#f2b8a0",
+  w: "#f4ead2", W: "#d8c8a4", p: "#ff7fa8", P: "#d9578a", e: "#2a2440", c: "#ff9ec4", k: "#5a6a9a",
+};
+// Saturation steps used as she fades during deletion (spec 9.3)
+const SATURATION_LEVELS = [1, 0.8, 0.6, 0.4, 0.2];
+
+function desaturate(hex, sat) {
+  const n = parseInt(hex.slice(1), 16);
+  const r = (n >> 16) & 255, g = (n >> 8) & 255, b = n & 255;
+  const y = 0.299 * r + 0.587 * g + 0.114 * b;
+  const mix = (v) => Math.round(y + (v - y) * sat);
+  return `rgb(${mix(r)}, ${mix(g)}, ${mix(b)})`;
+}
+const SPRITE_PALETTES = SATURATION_LEVELS.map((sat) =>
+  Object.fromEntries(Object.entries(SPRITE_COLORS).map(([k, v]) => [k, desaturate(v, sat)])));
+
+// Every frame (plus the mirrored side view) is drawn once per saturation level at startup.
+const SPRITES = {};
+function buildSprites() {
+  const frames = {
+    ...SPRITE_FRAMES,
+    threeqR: SPRITE_FRAMES.threeq.map((row) => [...row].reverse().join("")),
+  };
+  for (const [name, rows] of Object.entries(frames)) {
+    SPRITES[name] = SPRITE_PALETTES.map((pal) => {
+      const c = document.createElement("canvas");
+      c.width = 32;
+      c.height = 32;
+      const g = c.getContext("2d");
+      rows.forEach((row, y) => {
+        for (let x = 0; x < 32; x++) {
+          const col = pal[row[x]];
+          if (col) { g.fillStyle = col; g.fillRect(x, y, 1, 1); }
+        }
+      });
+      return c;
+    });
+  }
+}
+
+// Animations advance on 8th notes; "every" = how many 8ths each frame lasts.
+const ANIMS = {
+  back_sway:   { frames: ["back0", "back1"], every: 2 },
+  back_still:  { frames: ["back0"], every: 1 },
+  turn:        { frames: ["back0", "threeq", "front0"], every: 1, then: "front_idle" },
+  front_idle:  { frames: ["front0", "front1"], every: 4 },
+  bob:         { frames: ["front0", "bob1"], every: 1 },
+  dance:       { frames: ["dance0", "dance1", "dance2", "dance3"], every: 1 },
+  spin:        { frames: ["front0", "threeq", "back0", "threeqR"], every: 1 },
+  listen:      { frames: ["listen"], every: 1 },
+  smile_still: { frames: ["smile"], every: 1 },
+};
+
+const Clara = {
+  x: 192,          // 96 px wide, centered at x 240
+  y: 104,          // feet at y 200
+  scale: 3,
+  anim: "back_sway",
+  frame: "back0",
+  animStart: 0,    // 8th-note count when the current animation began
+  eighth: 0,
+  hopUntil: 0,
+  blinkUntil: 0,
+  nextBlink: 0,
+  talking: false,      // true while she is speaking a line
+  mouthOpen: false,    // flips every 2 typed characters
+  previewTalk: false,  // the 0-key animation viewer's talk loop
+  jump: 0,
+  saturation: 0,   // index into SATURATION_LEVELS
+  alpha: 1,        // she fades as she is deleted (spec 9.3)
+  voiceShift: 0,   // semitones; her voice drops as she fades
+  hidden: new Uint8Array(32 * 32),   // sprite pixels already erased
+  hiddenCount: 0,
+  hideOrder: [],   // every pixel any frame uses, in a fixed shuffled order
+  maskCanvas: null,
+  tmpCanvas: null,
+
+  // Called once after the sprites are built
+  prepareErasing() {
+    const used = new Set();
+    for (const rows of Object.values(SPRITE_FRAMES)) {
+      rows.forEach((row, y) => { for (let x = 0; x < 32; x++) if (row[x] !== ".") used.add(y * 32 + x); });
+    }
+    // Shuffle with a fixed seed so she always dissolves the same way
+    let seed = 1234;
+    const rand = () => { seed = (seed + 0x6d2b79f5) | 0; let t = Math.imul(seed ^ (seed >>> 15), 1 | seed); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
+    const order = [...used];
+    for (let i = order.length - 1; i > 0; i--) {
+      const j = Math.floor(rand() * (i + 1));
+      [order[i], order[j]] = [order[j], order[i]];
+    }
+    this.hideOrder = order;
+    for (const name of ["maskCanvas", "tmpCanvas"]) {
+      this[name] = document.createElement("canvas");
+      this[name].width = 32;
+      this[name].height = 32;
+    }
+  },
+
+  // Each press hides 1/16 of her pixels; the last press hides everything left (spec 9.3, 9.5)
+  erasePixels(all) {
+    const per = Math.floor(this.hideOrder.length / 16);
+    const count = all ? this.hideOrder.length - this.hiddenCount : per;
+    const mask = this.maskCanvas.getContext("2d");
+    mask.fillStyle = "#000";
+    const rows = SPRITE_FRAMES[this.frame] || SPRITE_FRAMES.front0;
+    const pal = SPRITE_PALETTES[this.saturation];
+    for (let k = 0; k < count && this.hiddenCount < this.hideOrder.length; k++) {
+      const pos = this.hideOrder[this.hiddenCount++];
+      this.hidden[pos] = 1;
+      const px = pos % 32;
+      const py = Math.floor(pos / 32);
+      mask.fillRect(px, py, 1, 1);
+      // The pixel floats away as a speck of her own color
+      const ch = rows[py] ? rows[py][px] : ".";
+      if (ch !== ".") {
+        const sx = this.x + px * this.scale + 1;
+        const sy = this.y + py * this.scale + 1;
+        if (all) FX.dust(sx, sy, pal[ch], 20, 50, 1500);
+        else FX.dust(sx, sy, pal[ch], 10, 30, 1000);
+      }
+    }
+  },
+
+  slowBlink() {
+    this.blinkUntil = performance.now() + 500;
+    this.nextBlink = performance.now() + 4000;
+  },
+
+  play(name) {
+    if (this.anim === name) return;
+    this.anim = name;
+    this.animStart = this.eighth;
+    this.updateFrame();
+  },
+
+  hop() { this.hopUntil = performance.now() + 200; },
+
+  tick8(eighth) {
+    this.eighth = eighth;
+    const a = ANIMS[this.anim];
+    if (a.then && eighth - this.animStart >= a.frames.length * a.every) {
+      this.play(a.then);
+      return;
+    }
+    this.updateFrame();
+    // The spin jumps on beat 3 of the bar
+    const inBar = mod(eighth, 8);
+    this.jump = this.anim === "spin" && !REDUCED_MOTION ? (inBar === 4 ? -4 : inBar === 5 ? -2 : 0) : 0;
+  },
+
+  updateFrame() {
+    const a = ANIMS[this.anim];
+    const i = Math.floor(Math.max(0, this.eighth - this.animStart) / a.every);
+    this.frame = a.then ? a.frames[Math.min(i, a.frames.length - 1)] : a.frames[i % a.frames.length];
+  },
+
+  draw(now) {
+    if (now > this.nextBlink) {
+      this.blinkUntil = now + 120;
+      this.nextBlink = now + 3000 + Math.random() * 2000;
+    }
+    const level = this.saturation;
+    const s = this.scale;
+    const x = this.x;
+    const y = this.y + (now < this.hopUntil ? -6 : 0) + this.jump;
+    if (this.hiddenCount >= this.hideOrder.length && this.hideOrder.length) return;   // she's gone
+    ctx.save();
+    ctx.globalAlpha = this.alpha;
+    if (this.hiddenCount > 0) {
+      // Draw her with the erased pixels cut out
+      const t = this.tmpCanvas.getContext("2d");
+      t.globalCompositeOperation = "source-over";
+      t.clearRect(0, 0, 32, 32);
+      t.drawImage(SPRITES[this.frame][level], 0, 0);
+      t.globalCompositeOperation = "destination-out";
+      t.drawImage(this.maskCanvas, 0, 0);
+      ctx.drawImage(this.tmpCanvas, x, y, 32 * s, 32 * s);
+    } else {
+      ctx.drawImage(SPRITES[this.frame][level], x, y, 32 * s, 32 * s);
+    }
+
+    // Blink and mouth are drawn on top, only on frames that show her face
+    const face = FACE_OFFSET[this.frame];
+    if (!face) { ctx.restore(); return; }
+    const pal = SPRITE_PALETTES[level];
+    const px = (col, row, key) => {
+      const cx = col + face[0];
+      const cy = row + face[1];
+      if (this.hidden[cy * 32 + cx]) return;
+      rect(x + cx * s, y + cy * s, s, s, pal[key]);
+    };
+    if (now < this.blinkUntil && !NO_BLINK.has(this.frame)) {
+      for (const c of [11, 12, 19, 20]) { px(c, 12, "s"); px(c, 13, "e"); }
+    }
+    const mouth = this.talking ? this.mouthOpen : (this.previewTalk && Math.floor(now / 120) % 2 === 0);
+    if (mouth) {
+      px(15, 15, "e"); px(16, 15, "e"); px(15, 16, "c"); px(16, 16, "c");
+    }
+    ctx.restore();
+  },
+};
+
+const DANCE_TIERS = ["front_idle", "bob", "dance", "spin"];
+
+/* Dance tiers (spec 6.3): how much the player played in the last 2 bars picks Clara's moves. */
+const Dance = {
+  mode: "off",      // "auto" in S3 and S4; the story poses her by hand otherwise
+  tier: 0,
+  override: null,   // a reaction's move for one bar: { anim, untilBeat }
+
+  notesInLastTwoBars() {
+    const since = Tone.now() - 2 * Tone.Time("1m").toSeconds();
+    let count = 0;
+    for (let i = Player.notes.length - 1; i >= 0 && Player.notes[i].t > since; i--) count++;
+    return count;
+  },
+
+  onBeat(beat) {
+    if (this.mode !== "auto") return;
+    const n = this.notesInLastTwoBars();
+    let tier = n === 0 ? 0 : n <= 4 ? 1 : n <= 10 ? 2 : 3;
+    let anim = DANCE_TIERS[tier];
+
+    if (Story.stage === "S4") {
+      if (UI.playerTurn && tier === 0) anim = "listen";              // waiting for you
+      if (!UI.playerTurn && tier === 0) { tier = 1; anim = "bob"; }  // her turn: she's playing
+    }
+    if (this.override) {
+      if (beat < this.override.untilBeat) {
+        anim = this.override.anim;
+        if (anim === "spin") tier = 3;
+      } else {
+        this.override = null;
+      }
+    }
+    this.tier = tier;
+    Clara.play(anim);
+
+    // Pink sparkles around her head when she's really dancing
+    const sparkles = [0, 0, 2, 4][tier];
+    for (let i = 0; i < sparkles; i++) {
+      FX.twinkle(240 + (Math.random() * 56 - 28), 118 + (Math.random() * 28 - 14));
+    }
+  },
+};
+
+/* =====================================================================
+   DIALOGUE (spec 11): the box, the typewriter and Clara's voice
+   ===================================================================== */
+const BOX = { x: 60, y: 16, w: 300, h: 52, pad: 8, lineH: 14, maxW: 284 };
+
+function wrapText(str, maxW) {
+  ctx.font = `12px ${CONFIG.font}`;
+  const lines = [];
+  let line = "";
+  for (const word of str.split(" ")) {
+    const test = line ? line + " " + word : word;
+    if (line && ctx.measureText(test).width > maxW) {
+      lines.push(line);
+      line = word;
+    } else {
+      line = test;
+    }
+  }
+  if (line) lines.push(line);
+  return lines.slice(0, 3);
+}
+
+const Dialogue = {
+  queue: [],
+  line: null,     // the line on screen
+  clock: 0,       // ms of visible time; stops while the tab is hidden
+  last: 0,
+  gapUntil: 0,
+  lastBlip: 0,
+  lastDone: -1e9, // clock time the last line finished
+  lastTyped: -1e9, // clock time the last line finished typing
+
+  // Queue a line. opts: { thought: true for inner thoughts, onStart(), onDone() }
+  say(str, opts = {}) {
+    this.queue.push({ str, ...opts });
+  },
+
+  busy() { return !!this.line || this.queue.length > 0; },
+  clear() { this.queue = []; this.line = null; },
+  typing() { return !!this.line && this.line.phase === "typing"; },
+
+  // Space or a click on the box: first finish the typing, then go straight to the next line.
+  // Lines still advance on their own for players who just watch.
+  skip() {
+    const L = this.line;
+    if (!L) return;
+    if (L.phase === "typing") L.shown = L.full.length;
+    else if (L.phase === "hold") L.until = this.clock;
+  },
+
+  hit(e) {
+    const r = canvas.getBoundingClientRect();
+    const x = ((e.clientX - r.left) / r.width) * CONFIG.W;
+    const y = ((e.clientY - r.top) / r.height) * CONFIG.H;
+    return !!this.line && x >= BOX.x && x < BOX.x + BOX.w && y >= BOX.y && y < BOX.y + BOX.h;
+  },
+
+  pauseAfter(full, i) {
+    const ch = full[i];
+    if (ch === ".") return full[i + 1] === "." || full[i - 1] === "." ? 150 : 250;
+    if (ch === "!" || ch === "?") return 250;
+    if (ch === ",") return 120;
+    if (ch === "…") return 300;
+    return 0;
+  },
+
+  begin(item, t) {
+    const lines = wrapText(item.str, BOX.maxW);
+    this.line = { ...item, lines, full: lines.join(" "), shown: 0, phase: "typing", nextAt: t };
+    if (Audio.ready) {
+      let vol = item.thought ? -34 : -26;
+      if (Story.stage === "S6") vol = -26 - (16 - Story.r) * 0.5;   // quieter as she fades
+      Audio.voice.volume.value = vol;
+    }
+    if (item.onStart) item.onStart();
+  },
+
+  blip() {
+    const now = performance.now();
+    if (!Audio.ready || now - this.lastBlip < CONFIG.dialogue.blipMinGap) return;
+    this.lastBlip = now;
+    // A5 plus a small random step, for a lilting, sing-song voice
+    const step = [-2, 0, 2, 4][Math.floor(Math.random() * 4)];
+    Audio.voice.triggerAttackRelease(Tone.Frequency("A5").transpose(step + Clara.voiceShift), "64n", Tone.now());
+  },
+
+  update(now) {
+    const D = CONFIG.dialogue;
+    this.clock += Math.min(100, Math.max(0, now - (this.last || now)));
+    this.last = now;
+    const t = this.clock;
+
+    if (!this.line) {
+      if (this.queue.length && t >= this.gapUntil) this.begin(this.queue.shift(), t);
+    }
+    const L = this.line;
+    if (L) {
+      if (L.phase === "typing") {
+        while (L.shown < L.full.length && t >= L.nextAt) {
+          const ch = L.full[L.shown];
+          L.shown++;
+          if (ch !== " ") this.blip();
+          if (L.shown % 2 === 0) Clara.mouthOpen = !Clara.mouthOpen;
+          L.nextAt += D.typeMs + this.pauseAfter(L.full, L.shown - 1);
+        }
+        if (L.shown >= L.full.length) {
+          L.phase = "hold";
+          L.until = t + D.holdBase + D.holdPerChar * L.full.length;
+          this.lastTyped = t;
+        }
+      } else if (L.phase === "hold" && t >= L.until) {
+        L.phase = "fade";
+        L.fadeStart = t;
+      } else if (L.phase === "fade" && t >= L.fadeStart + D.fadeMs) {
+        this.line = null;
+        this.gapUntil = t + D.gapMs + (L.extraGap || 0);
+        this.lastDone = t;
+        if (L.onDone) L.onDone();
+      }
+    }
+    // Her mouth moves only while a spoken line is typing
+    Clara.talking = this.typing() && !this.line.thought;
+    if (!Clara.talking) Clara.mouthOpen = false;
+  },
+
+  draw() {
+    const L = this.line;
+    if (!L) return;
+    const alpha = L.phase === "fade" ? Math.max(0, 1 - (this.clock - L.fadeStart) / CONFIG.dialogue.fadeMs) : 1;
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    if (!L.thought) {
+      // Spoken lines sit in a box; thoughts float with no box, as if unheard
+      ctx.globalAlpha = alpha * 0.9;
+      rect(BOX.x, BOX.y, BOX.w, BOX.h, PAL.panel);
+      ctx.globalAlpha = alpha;
+      outline(BOX.x, BOX.y, BOX.w, BOX.h, PAL.border);
+    }
+    let remaining = L.shown;
+    L.lines.forEach((line, i) => {
+      if (remaining <= 0) return;
+      const part = line.slice(0, remaining);
+      remaining -= line.length + 1;
+      text(part, BOX.x + BOX.pad, BOX.y + BOX.pad + i * BOX.lineH, L.thought ? PAL.textDim : PAL.text, 12);
+    });
+    // A small blinking ▸ shows the line is done and Space or a click moves on
+    if (!L.thought && L.phase === "hold" && Math.floor(this.clock / 400) % 2 === 0) {
+      const tx = BOX.x + BOX.w - 12;
+      const ty = BOX.y + BOX.h - 11;
+      rect(tx, ty, 1, 5, PAL.textDim);
+      rect(tx + 1, ty + 1, 1, 3, PAL.textDim);
+      rect(tx + 2, ty + 2, 1, 1, PAL.textDim);
+    }
+    ctx.restore();
+  },
+};
+
+/* =====================================================================
+   FX: note glyphs and sparkles (spec 5.3)
+   ===================================================================== */
+const FX = {
+  glyphs: [],
+  sparks: [],
+  twinkles: [],
+  dustMotes: [],
+  flights: [],
+  keyFlash: new Array(8).fill(0),
+
+  // A pixel of Clara drifting upward and fading
+  dust(x, y, color, minDist, maxDist, dur) {
+    if (REDUCED_MOTION && Math.random() < 0.5) return;
+    this.dustMotes.push({
+      x, y, color, dur,
+      dx: Math.random() * 8 - 4,
+      dy: -(minDist + Math.random() * (maxDist - minDist)),
+      t0: performance.now(),
+    });
+    while (this.dustMotes.length > 1500) this.dustMotes.shift();
+  },
+
+  // A deleted byte flies from her code to its song slot along an arc (spec 9.3)
+  flyByte(row, onLand) {
+    this.flights.push({ row, byte: CODE[row], t0: performance.now(), dur: 700, onLand });
+  },
+
+  twinkle(x, y) {
+    if (REDUCED_MOTION && Math.random() < 0.5) return;
+    this.twinkles.push({ x: Math.round(x), y: Math.round(y), t0: performance.now(), dur: 600 });
+    while (this.twinkles.length > 60) this.twinkles.shift();
+  },
+
+  noteVisual(index) {
+    const now = performance.now();
+    this.keyFlash[index] = now + 120;
+    const x0 = 162 + index * 20 + 8;
+    const away = Story.stage === "S6" || Story.stage === "S7";   // no Clara to reach: float up and fade
+    this.glyphs.push({
+      x0,
+      y0: 236,
+      tx: away ? x0 : 240 + (Math.random() * 40 - 20),
+      ty: away ? 120 : 162 + (Math.random() * 16 - 8),   // her chest, so her face stays visible
+      t0: now,
+      dur: 1200,
+      color: ladderColor(index),
+      fadeOnly: away,
+    });
+    if (this.glyphs.length > 40) this.glyphs.shift();
+  },
+
+  // Clara's echo of the player's phrase: glyphs float from her back down to the keys
+  echoVisual(index) {
+    this.glyphs.push({
+      x0: 240 + (Math.random() * 16 - 8),
+      y0: 162,
+      tx: 162 + index * 20 + 8,
+      ty: 232,
+      t0: performance.now(),
+      dur: 900,
+      color: ladderColor(index),
+      reverse: true,
+    });
+    if (this.glyphs.length > 40) this.glyphs.shift();
+  },
+
+  burst(x, y, color) {
+    const now = performance.now();
+    const count = (6 + Math.floor(Math.random() * 5)) >> (REDUCED_MOTION ? 1 : 0);
+    for (let i = 0; i < count; i++) {
+      const angle = Math.random() * Math.PI * 2;
+      const dist = 8 + Math.random() * 8;
+      this.sparks.push({ x, y, dx: Math.cos(angle) * dist, dy: Math.sin(angle) * dist, t0: now, dur: 500, color });
+    }
+    while (this.sparks.length > 200) this.sparks.shift();
+  },
+
+  draw(now) {
+    // Rising glyphs: up from the key, then curving toward Clara
+    for (let i = this.glyphs.length - 1; i >= 0; i--) {
+      const g = this.glyphs[i];
+      const p = Math.min(1, (now - g.t0) / g.dur);
+      const e = 1 - Math.pow(1 - p, 3);                 // ease-out
+      const cx = g.reverse ? g.tx : g.x0;               // curve control point
+      const cy = g.reverse ? g.y0 - 30 : g.y0 - 60;
+      const x = (1 - e) * (1 - e) * g.x0 + 2 * (1 - e) * e * cx + e * e * g.tx;
+      const y = (1 - e) * (1 - e) * g.y0 + 2 * (1 - e) * e * cy + e * e * g.ty;
+      ctx.save();
+      ctx.globalAlpha = g.fadeOnly ? 1 - p : 1 - 0.4 * p;
+      ctx.shadowColor = g.color;
+      ctx.shadowBlur = 6;
+      text("1", Math.round(x), Math.round(y) - 6, g.color, 12, "center");
+      ctx.restore();
+      if (p >= 1) {
+        if (!g.reverse && !g.fadeOnly) this.burst(g.tx, g.ty, g.color);
+        this.glyphs.splice(i, 1);
+      }
+    }
+    // Pink twinkles: a small plus that shrinks to a dot and fades
+    for (let i = this.twinkles.length - 1; i >= 0; i--) {
+      const t = this.twinkles[i];
+      const p = (now - t.t0) / t.dur;
+      if (p >= 1) { this.twinkles.splice(i, 1); continue; }
+      ctx.globalAlpha = 1 - p;
+      rect(t.x, t.y, 1, 1, PAL.pink);
+      if (p < 0.5) {
+        rect(t.x - 1, t.y, 1, 1, PAL.pink); rect(t.x + 1, t.y, 1, 1, PAL.pink);
+        rect(t.x, t.y - 1, 1, 1, PAL.pink); rect(t.x, t.y + 1, 1, 1, PAL.pink);
+      }
+      ctx.globalAlpha = 1;
+    }
+    // Dust: pixels of Clara floating away
+    for (let i = this.dustMotes.length - 1; i >= 0; i--) {
+      const d = this.dustMotes[i];
+      const p = (now - d.t0) / d.dur;
+      if (p >= 1) { this.dustMotes.splice(i, 1); continue; }
+      const e = 1 - Math.pow(1 - p, 2);
+      ctx.globalAlpha = 1 - p;
+      rect(Math.round(d.x + d.dx * e), Math.round(d.y + d.dy * e), 1, 1, d.color);
+      ctx.globalAlpha = 1;
+    }
+    // Bytes in flight to the song track
+    for (let i = this.flights.length - 1; i >= 0; i--) {
+      const f = this.flights[i];
+      const p = Math.min(1, (now - f.t0) / f.dur);
+      const e = p < 0.5 ? 2 * p * p : 1 - Math.pow(-2 * p + 2, 2) / 2;   // ease-in-out
+      const fromX = 392, fromY = 18 + f.row * 12;
+      const toX = SONG.x + f.row * (SONG.w + SONG.gap) + 1, toY = SONG.y + 1;
+      const bx = fromX + (toX - fromX) * e;
+      const by = fromY + (toY - fromY) * e - 24 * Math.sin(Math.PI * e);
+      const cellW = 8 + (2 - 8) * e, cellH = 8 + (10 - 8) * e, pitch = 9 + (2 - 9) * e;
+      for (let b = 0; b < 8; b++) {
+        const on = (f.byte >> (7 - b)) & 1;
+        ctx.globalAlpha = on ? 1 : 1 - e;
+        rect(Math.round(bx + b * pitch), Math.round(by), Math.max(1, Math.round(cellW)), Math.round(cellH), on ? PAL.bit1 : PAL.bit0);
+      }
+      ctx.globalAlpha = 1;
+      if (Math.random() < 0.8) {
+        this.sparks.push({ x: bx + Math.random() * 8 * pitch, y: by + 4, dx: Math.random() * 4 - 2, dy: Math.random() * 4, t0: now, dur: 400, color: PAL.bit1 });
+      }
+      if (p >= 1) {
+        this.flights.splice(i, 1);
+        if (f.onLand) f.onLand();
+      }
+    }
+    // Sparkles drift outward and fade
+    for (let i = this.sparks.length - 1; i >= 0; i--) {
+      const s = this.sparks[i];
+      const p = (now - s.t0) / s.dur;
+      if (p >= 1) { this.sparks.splice(i, 1); continue; }
+      const e = 1 - Math.pow(1 - p, 2);
+      ctx.globalAlpha = 1 - p;
+      rect(Math.round(s.x + s.dx * e), Math.round(s.y + s.dy * e), 1, 1, s.color);
+      ctx.globalAlpha = 1;
+    }
+  },
+};
+
+/* =====================================================================
+   RENDER
+   ===================================================================== */
+const UI = {
+  step: 0, bar: 0, chordIndex: 0, songBar: 0, lit: {},
+  claraReading: true,   // underline the code row only while she reads her bytes
+  playerTurn: false,    // S4: bars 2–3 of each cycle
+  keyPulse: false,      // S1: invite the first note
+  hint: null,           // S1 fallback text under the keys
+  sweepStart: null,     // S3: 8th note when the A → K sweep began
+  songTrackShownAt: 0,
+  prompt: false,        // S5: the Backspace prompt
+  promptFlash: 0,
+  promptStatic: false,  // S6: the prompt stops pulsing
+  deleted: new Array(16).fill(false),     // S6: rows gone from her code
+  songBytes: new Array(16).fill(false),   // S6: bytes that have landed in the song
+  slotLit: {},          // S7: song-track bits lighting as they play
+};
+const canvas = document.getElementById("c");
+const ctx = canvas.getContext("2d");
+let scale = 1;
+
+function resize() {
+  const host = document.getElementById("stage");
+  const w = host.clientWidth;
+  const h = host.clientHeight;
+  const fit = Math.min(w / CONFIG.W, h / CONFIG.H);
+  // Whole-number scaling keeps pixels crisp on big screens; smaller screens (phones) scale smoothly
+  scale = fit >= 2 ? Math.floor(fit) : fit;
+  const dpr = window.devicePixelRatio || 1;
+  canvas.style.width = Math.round(CONFIG.W * scale) + "px";
+  canvas.style.height = Math.round(CONFIG.H * scale) + "px";
+  canvas.width = Math.round(CONFIG.W * scale * dpr);
+  canvas.height = Math.round(CONFIG.H * scale * dpr);
+  ctx.setTransform(scale * dpr, 0, 0, scale * dpr, 0, 0);
+  ctx.imageSmoothingEnabled = false;
+}
+window.addEventListener("resize", resize);
+
+function rect(x, y, w, h, color) {
+  ctx.fillStyle = color;
+  ctx.fillRect(x, y, w, h);
+}
+function outline(x, y, w, h, color) {
+  rect(x, y, w, 1, color);
+  rect(x, y + h - 1, w, 1, color);
+  rect(x, y, 1, h, color);
+  rect(x + w - 1, y, 1, h, color);
+}
+function text(str, x, y, color, size = 12, align = "left") {
+  ctx.font = `${size}px ${CONFIG.font}`;
+  ctx.textBaseline = "top";
+  ctx.textAlign = align;
+  ctx.fillStyle = color;
+  ctx.fillText(str, x, y);
+}
+
+function drawTitle(now) {
+  const on = Math.floor(now / 500) % 2 === 0;
+  if (on) text("[ press any key ]", CONFIG.W / 2, 122, PAL.textDim, 12, "center");
+  text("headphones recommended", CONFIG.W / 2, 146, PAL.border, 10, "center");
+}
+
+function drawCodePanel(now) {
+  // In S7 the empty panel fades away over 1 s
+  let fade = 1;
+  if (Story.stage === "S7") {
+    fade = 1 - (now - Ending.s7At) / 1000;
+    if (fade <= 0) return;
+  }
+  ctx.save();
+  ctx.globalAlpha = fade;
+  drawCodePanelContents(now);
+  ctx.restore();
+}
+
+function drawCodePanelContents(now) {
+  rect(384, 4, 88, 210, PAL.panel);
+  outline(384, 4, 88, 210, PAL.border);
+  text("clara.bin", 392, 5, PAL.textDim, 10);
+  for (let row = 0; row < 16; row++) {
+    const byte = CODE[row];
+    const y = 18 + row * 12;
+    if (UI.deleted[row]) {
+      outline(392, y, 71, 8, PAL.border);   // an empty row where a byte used to be
+      continue;
+    }
+    for (let bit = 0; bit < 8; bit++) {
+      const x = 392 + bit * 9;
+      const on = (byte >> (7 - bit)) & 1;
+      const lit = (UI.lit[row * 8 + bit] || 0) > now;
+      if (lit) {
+        rect(x - 1, y - 1, 10, 10, "rgba(143, 227, 255, 0.35)");   // soft glow
+        rect(x, y, 8, 8, PAL.bitPlay);
+      } else {
+        rect(x, y, 8, 8, on ? PAL.bit1 : PAL.bit0);
+      }
+    }
+    // The row being read right now gets a warm underline
+    if (row === UI.songBar && UI.claraReading) rect(392, y + 9, 71, 1, PAL.warm);
+  }
+}
+
+function drawFloor() {
+  rect(170, 201, 140, 1, PAL.border);
+}
+
+function drawKeyRow(now) {
+  const letters = ["A", "S", "D", "F", "G", "H", "J", "K"];
+  // S1: the keys breathe to invite the first note
+  const breathe = UI.keyPulse ? 0.8 + 0.2 * Math.sin((now / 1000) * Math.PI * 2) : 1;
+  // S3, line I1: the keys light up A → K, one per 8th note, twice
+  const sweep = UI.sweepStart !== null ? Clara.eighth - UI.sweepStart : -1;
+  const sweepKey = sweep >= 0 && sweep < 16 ? sweep % 8 : -1;
+  // S4, player's turn: the row's border pulses on every beat
+  const turnPulse = UI.playerTurn ? 1 - (UI.step % 4) / 4 : 0;
+
+  for (let i = 0; i < 8; i++) {
+    const x = 162 + i * 20;
+    const lit = FX.keyFlash[i] > now || i === sweepKey;
+    ctx.globalAlpha = breathe;
+    if (lit) rect(x, 236, 16, 16, PAL.warm);
+    outline(x, 236, 16, 16, lit ? PAL.warm : PAL.border);
+    text(letters[i], x + 8, 238, lit ? PAL.bg : PAL.text, 12, "center");
+    ctx.globalAlpha = 1;
+  }
+  if (turnPulse > 0) {
+    ctx.globalAlpha = 0.25 + 0.75 * turnPulse;
+    outline(158, 232, 164, 24, PAL.warm);
+    ctx.globalAlpha = 1;
+  }
+}
+
+function drawHint(now) {
+  if (!UI.hint) return;
+  if (Math.floor(now / 500) % 2 === 0) text(UI.hint, 240, 256, PAL.textDim, 10, "center");
+}
+
+// The 16 song slots: empty until bytes arrive in S6
+const SONG = { x: 42, y: 212, w: 18, h: 12, gap: 3 };   // ends at x 375, clear of the code panel
+function drawSongTrack(now) {
+  if (!UI.songTrackShownAt) return;
+  ctx.globalAlpha = Math.min(1, (now - UI.songTrackShownAt) / 1000);
+  const fade = Math.min(1, (now - UI.songTrackShownAt) / 1000);
+  for (let i = 0; i < 16; i++) {
+    const sx = SONG.x + i * (SONG.w + SONG.gap);
+    ctx.globalAlpha = fade;
+    outline(sx, SONG.y, SONG.w, SONG.h, PAL.border);
+    if (UI.songBytes[i]) {
+      // A stored byte: 8 thin bars, dim and silent until the ending, then bright once it has played
+      const played = Story.stage === "S7" && Ending.played[i];
+      for (let b = 0; b < 8; b++) {
+        if (!((CODE[i] >> (7 - b)) & 1)) continue;
+        const lit = played && (UI.slotLit[i * 8 + b] || 0) > now;
+        ctx.globalAlpha = fade * (played ? 1 : 0.35);
+        rect(sx + 1 + b * 2, SONG.y + 1, 2, SONG.h - 2, lit ? PAL.bitPlay : PAL.bit1);
+      }
+    }
+    // S7: after its bar plays, the slot shows the character it was all along
+    if (Ending.charAt[i]) {
+      ctx.globalAlpha = fade * Math.min(1, (now - Ending.charAt[i]) / 600);
+      text(CODE_TEXT[i], sx + SONG.w / 2, SONG.y + SONG.h + 2, PAL.textDim, 10, "center");
+    }
+  }
+  ctx.globalAlpha = 1;
+}
+
+const IS_TOUCH = window.matchMedia && matchMedia("(pointer: coarse)").matches;
+function promptHit(e) {
+  const r = canvas.getBoundingClientRect();
+  const x = ((e.clientX - r.left) / r.width) * CONFIG.W;
+  const y = ((e.clientY - r.top) / r.height) * CONFIG.H;
+  return UI.prompt && x >= 390 && x < 466 && y >= 214 && y < 238;
+}
+
+function drawPrompt(now) {
+  if (!UI.prompt) return;
+  const flash = UI.promptFlash > now;
+  const pulse = UI.promptStatic ? 0.85 : 0.55 + 0.45 * (0.5 + 0.5 * Math.sin((now / 1000) * Math.PI * 2));
+  ctx.globalAlpha = flash ? 1 : pulse;
+  text("⌫ backspace", 428, 222, flash ? PAL.text : PAL.warm, 10, "center");
+  // On touch screens the prompt is a button to tap
+  if (IS_TOUCH) outline(394, 218, 68, 16, flash ? PAL.text : PAL.warm);
+  ctx.globalAlpha = 1;
+}
+
+function drawDebug() {
+  if (location.hash !== "#debug") return;
+  rect(2, 2, 150, 72, "rgba(14,16,32,0.8)");
+  const jam = Audio.jamStartBar === null ? "—" : UI.bar - Audio.jamStartBar;
+  const lines = [
+    `stage ${Story.stage}   bar ${UI.bar}   jam ${jam}`,
+    `chord ${CHORDS[UI.chordIndex].name}   tier ${Dance.tier}`,
+    `notes in 2 bars ${Audio.ready ? Dance.notesInLastTwoBars() : 0}`,
+    `lines queued ${Dialogue.queue.length}${Dialogue.line ? " +1" : ""}   bytes left ${Story.r}`,
+    "keys: 1–7 jump to stage, ] speed",
+    `speed ${Audio.ready ? Math.round(Tone.getTransport().bpm.value) : CONFIG.bpm} bpm`,
+  ];
+  lines.forEach((l, i) => text(l, 6, 4 + i * 11, PAL.text, 10));
+}
+
+function frame(now) {
+  rect(0, 0, CONFIG.W, CONFIG.H, PAL.bg);
+  if (Story.stage === "S0" || Story.stage === "starting") {
+    drawTitle(now);
+  } else {
+    drawCodePanel(now);
+    drawFloor();
+    drawSongTrack(now);
+    Clara.draw(now);
+    drawKeyRow(now);
+    drawHint(now);
+    drawPrompt(now);
+    FX.draw(now);
+    Dialogue.update(now);
+    Dialogue.draw();
+    if (Story.stage === "S7") {
+      Ending.drawHeadphones(now);
+      Ending.drawToggles();
+      Ending.draw(now);
+    }
+  }
+  drawDebug();
+  requestAnimationFrame(frame);
+}
+
+/* =====================================================================
+   INPUT
+   ===================================================================== */
+function ensureAudioRunning() {
+  if (Audio.ready && Tone.getContext().state !== "running") Tone.start();
+}
+
+window.addEventListener("keydown", (e) => {
+  if (e.code === "Backspace") e.preventDefault();   // never let Backspace navigate away
+  if (e.code === "Space") e.preventDefault();
+  if (e.repeat) return;
+  if (Story.stage === "S0") { begin(); return; }
+  if (Story.stage === "starting") return;
+  ensureAudioRunning();
+  if (Story.stage === "S7" && Ending.replayReady) {
+    if (e.code === "Space" || e.code === "Enter") { Ending.replay(); return; }
+    if (e.code === "KeyP") { Ending.startPlayground(); return; }
+  }
+  if (Story.stage === "S7" && Ending.playground) {
+    const t = /^Digit([1-6])$/.exec(e.code);
+    if (t) { Ending.toggle(Number(t[1]) - 1); return; }
+  }
+
+  const keyIndex = KEY_CODES.indexOf(e.code);
+  if (keyIndex >= 0) { Player.press(keyIndex); return; }
+  if (e.code === "Space") { Dialogue.skip(); return; }
+  if (e.code === "Backspace") { Story.onBackspace(); return; }
+
+  // Debug mode only (#debug in the URL): stage jumps and double speed
+  if (location.hash === "#debug") {
+    const m = /^Digit([0-7])$/.exec(e.code);
+    if (m) Story.jump(Number(m[1]));
+    if (e.code === "BracketRight") {
+      const T = Tone.getTransport();
+      T.bpm.value = T.bpm.value > CONFIG.bpm ? CONFIG.bpm : CONFIG.bpm * 2;
+    }
+  }
+});
+
+window.addEventListener("keyup", (e) => {
+  const keyIndex = KEY_CODES.indexOf(e.code);
+  if (keyIndex >= 0) Player.release(keyIndex);
+});
+window.addEventListener("blur", () => Player.releaseAll());
+
+// Clicking or tapping a key cell plays it too (spec 5.1: touch devices)
+const pointerKeys = {};
+function keyAtPointer(e) {
+  const r = canvas.getBoundingClientRect();
+  const x = ((e.clientX - r.left) / r.width) * CONFIG.W;
+  const y = ((e.clientY - r.top) / r.height) * CONFIG.H;
+  for (let i = 0; i < 8; i++) {
+    const kx = 162 + i * 20;
+    if (x >= kx - 2 && x < kx + 18 && y >= 232 && y < 256) return i;
+  }
+  return -1;
+}
+
+canvas.addEventListener("pointerdown", (e) => {
+  canvas.focus();
+  if (Story.stage === "S0") { begin(); return; }
+  ensureAudioRunning();
+  const choice = Story.stage === "S7" ? Ending.choiceAt(e) : null;
+  if (choice === "listen") { Ending.replay(); return; }
+  if (choice === "play") { Ending.startPlayground(); return; }
+  const toggle = Story.stage === "S7" ? Ending.toggleAt(e) : -1;
+  if (toggle >= 0) { Ending.toggle(toggle); return; }
+  if (Dialogue.hit(e)) { Dialogue.skip(); return; }
+  if (promptHit(e)) { Story.onBackspace(); return; }   // click or tap the ⌫ prompt
+  const i = keyAtPointer(e);
+  if (i >= 0) {
+    pointerKeys[e.pointerId] = i;
+    canvas.setPointerCapture(e.pointerId);
+    Player.press(i);
+  }
+});
+function endPointer(e) {
+  const i = pointerKeys[e.pointerId];
+  if (i !== undefined) {
+    Player.release(i);
+    delete pointerKeys[e.pointerId];
+  }
+}
+canvas.addEventListener("pointerup", endPointer);
+canvas.addEventListener("pointercancel", endPointer);
+
+// Pause everything while the tab is hidden; story timing follows the Transport.
+document.addEventListener("visibilitychange", () => {
+  if (!Audio.ready) return;
+  const T = Tone.getTransport();
+  if (document.hidden) T.pause();
+  else if (Story.stage !== "S0") T.start();
+});
+
+/* =====================================================================
+   BOOT
+   ===================================================================== */
+resize();
+buildSprites();
+Clara.prepareErasing();
+canvas.focus();
+if (document.fonts && document.fonts.load) {
+  document.fonts.load(`12px ${CONFIG.font}`).catch(() => {});
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
