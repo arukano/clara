@@ -18,12 +18,8 @@ Then you press a key.
 
 | Input | What it does |
 | --- | --- |
-| `A` `S` `D` `F` `G` `H` `J` `K` | Play notes (you can't play a wrong note) |
+| `A` `S` `D` `F` `G` `H` `J` `K` | Play notes |
 | `Space`, or click her words | Move to the next line |
-
-## How it works
-
-The whole game is one file, `index.html`. Every sound is synthesized live in the browser with [Tone.js](https://tonejs.github.io/), and every image is drawn in code on a canvas, so there are no audio or image files. Clara's melody is read straight from her own code: each of her 16 bytes is one bar of music, with every 1 a note and every 0 a rest.
 
 ## Credits
 
