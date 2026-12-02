@@ -4,7 +4,7 @@
 
 ![Clara, arms up, dancing](cover.png)
 
-**▶ [Play in your browser](https://arukano.github.io/clara/)** · [itch.io page](https://https://arukano.itch.io/clara)
+**▶ [Play in your browser](https://arukano.github.io/clara/)** · [itch.io page](https://arukano.itch.io/clara)
 
 ## About
 
